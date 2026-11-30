@@ -196,6 +196,9 @@ def train(rnd):
         cache = RoundCache(state, rnd.round_index)
         decisions = state / "planner-history.json"
         previous = json.loads(decisions.read_text(encoding="utf-8")) if decisions.is_file() else []
+        best_file = state / "a-best-public.json"
+        best_public = (json.loads(best_file.read_text(encoding="utf-8")).get("macro_f1", -1.0)
+                       if best_file.is_file() else -1.0)
         context = planner_context(rnd.round_index, parent, parent_score, y, previous)
         receipt = rnd.model(planner_messages(context), max_tokens=min(192, rnd.max_output_tokens),
                             temperature=0, enable_thinking=False)
@@ -271,7 +274,13 @@ def train(rnd):
             predict_argv=PREDICT_ARGV)
         measured = platform_score(submission, best["macro_f1"])
         gain = measured - parent_score["macro_f1"]
-        accept = gain > 1e-9
+        local_gain = best["macro_f1"] - parent_score["macro_f1"]
+        # RC15: never adopt a candidate that regresses the best public validation seen so far.
+        public_best = best["macro_f1"] >= best_public - 1e-9
+        accept = gain > 1e-9 and local_gain > 1e-6 and public_best
+        if accept and best["macro_f1"] > best_public:
+            best_public = best["macro_f1"]
+            best_file.write_text(json.dumps({"macro_f1": best_public}), encoding="utf-8")
         trace = {"context": context, "trials": trials, "accepted": accept, "chosen": recipe,
                  "execution": config["execution"],
                  "parent_macro_f1": parent_score["macro_f1"], "platform_macro_f1": measured}
@@ -310,3 +319,4 @@ def predict(sample, model_dir):
         scores[scores == scores[best]] = np.nextafter(scores[best], 0)
         scores[best] = np.nextafter(scores[best], 1)
     return [{"label": label, "score": float(value)} for label, value in zip(model.meta["classes"], scores)]
+

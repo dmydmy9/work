@@ -6,7 +6,12 @@ import numpy as np
 SETTINGS_PATH = '[["key","settings"],["index",0]]'
 METADATA_KEY = "c_regime_kernel_v1"
 RUL_CAP_KEY = "c_fitted_rul_caps_v1"
+HEALTH_KEY = "c_shared_sensor_health_v1"
 FEATURE_COUNT = 96
+HEALTH_FEATURES = 192
+HEALTH_STRENGTH = .50
+POSITIVE_TAPER = (100., 180.)
+NEGATIVE_TAPER = (80., 160.)
 
 
 def linear_basis(model, x):
@@ -138,3 +143,93 @@ def apply_rul_caps(model, x, predictions):
     for key, cap in caps["regimes"].items():
         maximum[regimes == int(key)] = cap
     return np.minimum(predictions, maximum)
+
+
+def health_design(sensors, regimes, normalization, forecasts, frequencies, phase):
+    values = np.zeros_like(sensors)
+    for regime, (center, scale, active) in normalization.items():
+        rows = regimes == regime
+        values[rows] = np.clip((sensors[rows] - center) / scale, -5, 5) * active
+    health = np.column_stack((values, values.mean(axis=1)))
+    return np.column_stack((np.ones(len(values)), health, forecasts / 100,
+                            np.cos(health @ frequencies + phase) / np.sqrt(HEALTH_FEATURES / 2)))
+
+
+def health_basis(sensor_count):
+    generator = np.random.default_rng(101)
+    return (generator.normal(0, .40, size=(sensor_count + 1, HEALTH_FEATURES)),
+            generator.uniform(0, 2 * np.pi, HEALTH_FEATURES))
+
+
+def fit_health_correction(model, x, targets, engines):
+    """Pool residual information across regimes with train-only sensor landmarks."""
+    paths = model.meta["paths"]
+    sensors = [i for i, path in enumerate(paths) if '["key","sensors"]' in path]
+    readings = x[:, sensors]
+    regimes = np.rint(x[:, paths.index(SETTINGS_PATH)]).astype(int)
+    normalization = {}
+    for key in np.unique(regimes):
+        rows = regimes == key
+        local, labels = readings[rows], targets[rows]
+        late, early = labels <= 30, labels >= 120
+        if min(np.count_nonzero(late), np.count_nonzero(early)) < 32:
+            continue
+        low, high = np.quantile(local, [.25, .75], axis=0)
+        center = np.median(local[late], axis=0)
+        change = np.median(local[early], axis=0) - center
+        active = abs(change) > np.maximum(.20 * (high - low), 1e-8)
+        scale = np.where(active, np.sign(change) * np.maximum(abs(change), (high - low) / 2), 1.)
+        normalization[int(key)] = center, scale, active
+    frequencies, phase = health_basis(len(sensors))
+    base = predict_regime_kernel(model, x, compile_regime_kernel(model))
+    design = health_design(readings, regimes, normalization, base, frequencies, phase)
+    _, engine_index, counts = np.unique(engines, return_inverse=True, return_counts=True)
+    weighted = design.T * np.sqrt(np.median(counts) / counts[engine_index])
+    coefficients = np.linalg.solve(weighted @ design + .002 * len(design) * np.eye(design.shape[1]),
+                                   weighted @ (targets - base))
+    return {"by_regime": {str(key): [item.tolist() for item in values] for key, values in normalization.items()},
+            "coefficients": coefficients.tolist(), "positive_taper": POSITIVE_TAPER, "negative_taper": NEGATIVE_TAPER}
+
+
+def compile_health_correction(model):
+    metadata = model.meta.get(HEALTH_KEY)
+    if metadata is None:
+        return None
+    paths = model.meta["paths"]
+    sensors = [i for i, path in enumerate(paths) if '["key","sensors"]' in path]
+    settings = paths.index(SETTINGS_PATH)
+    normalized = {int(key): tuple(np.asarray(item, dtype=np.float64) for item in values)
+                  for key, values in metadata["by_regime"].items()}
+    for center, scale, active in normalized.values():
+        if (any(value.shape != (len(sensors),) or not np.isfinite(value).all() for value in (center, scale, active))
+                or (scale == 0).any() or not np.isin(active, [0, 1]).all()):
+            raise ValueError("invalid C shared health normalization")
+    coefficients = np.asarray(metadata["coefficients"], dtype=np.float64)
+    if coefficients.shape != (len(sensors) + HEALTH_FEATURES + 3,) or not np.isfinite(coefficients).all():
+        raise ValueError("invalid C shared health weights")
+    tapers = (metadata.get("negative_taper"), metadata.get("positive_taper"))
+    for taper, expected in zip(tapers, (NEGATIVE_TAPER, POSITIVE_TAPER), strict=True):
+        if taper is not None and tuple(taper) != expected:
+            raise ValueError("invalid C sensor correction taper")
+    return settings, sensors, normalized, (*health_basis(len(sensors)), coefficients), tapers
+
+
+def apply_health_correction(x, forecasts, compiled):
+    if compiled is None:
+        return forecasts
+    settings, sensors, normalization, (frequencies, phase, coefficients), tapers = compiled
+    regimes = np.rint(x[:, settings]).astype(int)
+    supported = np.isin(regimes, list(normalization))
+    if not supported.any():
+        return forecasts
+    base = forecasts[supported]
+    design = health_design(x[supported][:, sensors], regimes[supported], normalization, base, frequencies, phase)
+    correction = HEALTH_STRENGTH * np.clip(design @ coefficients, -45, 45)
+    limited = np.zeros_like(correction)
+    for effect, taper in zip((np.minimum(correction, 0), np.maximum(correction, 0)), tapers, strict=True):
+        if taper is not None:
+            start, stop = taper
+            effect *= np.clip((stop - base) / (stop - start), 0, 1)
+        limited += effect
+    forecasts[supported] = np.maximum(0, base + limited)
+    return forecasts

@@ -1,4 +1,4 @@
-"""Continue the official C-MAPSS MLP through contest SDK rounds."""
+﻿"""Continue the official C-MAPSS MLP through contest SDK rounds."""
 
 from functools import lru_cache, partial
 import json
@@ -13,8 +13,9 @@ from baselines.data import flatten
 from baselines.model import Model
 import numpy as np
 
-from school_c_recipes import CAP_RECIPE, CITY_RECIPES, continue_parent, group_ids, metrics
-from school_c_kernel import RUL_CAP_KEY, SETTINGS_PATH, compile_regime_kernel, predict_regime_kernel, validate_rul_caps
+from school_c_recipes import CAP_RECIPE, HEALTH_RECIPE, TAIL_CAP_RECIPE, CITY_RECIPES, continue_parent, group_ids, metrics
+from school_c_kernel import (RUL_CAP_KEY, SETTINGS_PATH, apply_health_correction, compile_health_correction,
+                             compile_regime_kernel, predict_regime_kernel, validate_rul_caps)
 from school_cache import RoundCache, check_candidate_upload, file_digest, fingerprint, projection_digest
 from school_planner import history_evidence, planner_messages, rank_untried_actions
 from school_runtime import request_plan, run_trials, scope_regressions, scope_rmse, write_candidate
@@ -23,8 +24,10 @@ from school_runtime import request_plan, run_trials, scope_regressions, scope_rm
 CODE_FILES = ("school_c_submission.py", "school_c_recipes.py", "school_c_kernel.py", "school_runtime.py", "school_cache.py",
               "school_planner.py", "school_profile.py")
 BASELINE_FILES = ("baselines/model.py", "baselines/data.py", "baselines/predict.py", "baselines/__init__.py")
-PREFERENCES = (CAP_RECIPE, "regime-kernel-5", "conservative-5", "official-5", "engine-balanced-5", "accelerated-5")
+PREFERENCES = (TAIL_CAP_RECIPE,)
 DESCRIPTIONS = {CAP_RECIPE: "fit regime residuals with a high RUL prediction cap estimated on training data",
+                TAIL_CAP_RECIPE: "fit tail-weighted regime residuals and cap the RUL tail",
+                HEALTH_RECIPE: "continue the parent and pool normalized sensor health residuals over engines",
                 "regime-kernel-5": "continue with lower learning rate and refit nonlinear sensor residuals by regime",
                 "conservative-5": "lower the official learning rate by four",
                 "official-5": "continue at the official learning rate",
@@ -36,6 +39,7 @@ SYSTEM = ("Plan one C-MAPSS continuation experiment from the supplied checkpoint
           "Use an empty actions array only when existing trials exhaust the useful candidates. "
           "Keep each statement under 12 words.")
 MIN_GAIN_CYCLES = .025
+VALIDATION_RUL_BOUNDARIES = (30, 90, 180)
 C_PATHS = flatten({"sensors": [0] * 21, "settings": [0] * 3})[0]
 
 
@@ -75,16 +79,34 @@ def read_projection(rows, model):
     return x, y, tuple(ids), projection_digest(x, y, ids, target_dtype="<f8")
 
 
-def scorer(model, x, y):
-    prediction = predict_regime_kernel(model, x, compile_regime_kernel(model))
+def scorer(model, x, y, *, engines=None):
+    prediction = apply_health_correction(x, predict_regime_kernel(model, x, compile_regime_kernel(model)),
+                                         compile_health_correction(model))
     if not np.isfinite(prediction).all():
         raise ValueError("C predictions must be finite")
     regimes = np.rint(x[:, model.meta["paths"].index(SETTINGS_PATH)]).astype(int)
     positive = np.maximum(prediction - y, 0.)
     result = metrics(y, prediction)
-    result["scope_rmse"] = scope_rmse(y, prediction, (30, 90, 180), regimes)
+    result["scope_rmse"] = scope_rmse(y, prediction, VALIDATION_RUL_BOUNDARIES, regimes)
     result["overestimate_q99"] = float(np.quantile(positive, .99))
     result["overestimate_nasa"] = float(np.expm1(positive / 10).sum())
+    result["underestimate_q99"] = float(np.quantile(np.maximum(y - prediction, 0.), .99))
+    if engines is not None:
+        squared = (prediction - y) ** 2
+        _, inverse, counts = np.unique(engines, return_inverse=True, return_counts=True)
+        result["engine_equal_rmse"] = float(np.sqrt(np.bincount(inverse, weights=squared) / counts).mean())
+        cohorts = np.asarray([name.split("_", 1)[0] for name in engines])
+        result["engine_cohort_rmse"] = {
+            key: float(np.sqrt(squared[cohorts == key].mean()))
+            for key in np.unique(cohorts) if len(set(engines[cohorts == key])) >= 2
+        }
+        bands = np.digitize(y, VALIDATION_RUL_BOUNDARIES)
+        result["cohort_lifetime_rmse"] = {}
+        for cohort in result["engine_cohort_rmse"]:
+            for band in range(len(VALIDATION_RUL_BOUNDARIES) + 1):
+                here = (cohorts == cohort) & (bands == band)
+                if np.count_nonzero(here) >= 24 and len(np.unique(engines[here])) >= 5:
+                    result["cohort_lifetime_rmse"][f"{cohort}:rul:{band}"] = float(np.sqrt(squared[here].mean()))
     return result, prediction
 
 
@@ -95,6 +117,21 @@ def validation_risk(parent, candidate):
         delta = candidate[key] - parent[key]
         if delta > max(floor, (ratio - 1.) * parent[key]):
             failures[key] = delta
+    return failures
+
+
+def health_risk(parent, candidate):
+    failures = validation_risk(parent, candidate)
+    failures.update(scope_regressions(parent["engine_cohort_rmse"], candidate["engine_cohort_rmse"], ratio=1.01, absolute=.3))
+    failures.update(scope_regressions(parent["cohort_lifetime_rmse"], candidate["cohort_lifetime_rmse"], ratio=1.03, absolute=1.))
+    if (len(candidate["engine_cohort_rmse"]) < 2
+            or parent["engine_equal_rmse"] - candidate["engine_equal_rmse"] <= MIN_GAIN_CYCLES):
+        failures["engine_equal_rmse_gain"] = parent["engine_equal_rmse"] - candidate["engine_equal_rmse"]
+    if len(candidate["cohort_lifetime_rmse"]) < 4:
+        failures["lifetime_coverage"] = len(candidate["cohort_lifetime_rmse"])
+    underestimate = candidate["underestimate_q99"] - parent["underestimate_q99"]
+    if underestimate > max(2., .05 * parent["underestimate_q99"]):
+        failures["underestimate_q99"] = underestimate
     return failures
 
 
@@ -134,7 +171,8 @@ def train(rnd):
     validation_groups = group_ids(validation_ids, allow_opaque=True)
     if groups is not None and validation_groups is not None and set(groups).intersection(validation_groups):
         raise ValueError("C training and validation share an engine")
-    parent_metrics, _ = scorer(parent, vx, vy)
+    score_projection = partial(scorer, engines=validation_groups)
+    parent_metrics, _ = score_projection(parent, vx, vy)
     baseline = Path(baseline_model.__file__).resolve().parent
     source = Path(__file__).resolve().parent
     trainer_id = fingerprint([np.__version__, file_digest(baseline / "model.py"),
@@ -151,11 +189,16 @@ def train(rnd):
         evidence = history_evidence(events, parent_hash=parent_hash, train_key=fit_key,
                                     evaluation_key=evaluation_key, seed=seed, compact=True)
         tested = {item["action"] for item in evidence["current"]}
-        available = [action for action in PREFERENCES if action not in tested
-                     and (groups is not None or not CITY_RECIPES[action][2])]
-        # When the fit is identical the ordinary kernel arm would refit the same capped predictor.
-        if RUL_CAP_KEY in parent.meta and parent.meta.get("c_fit_projection") == fit_key:
-            available = [action for action in available if action != "regime-kernel-5"]
+        eligible = PREFERENCES
+        missing_cohorts = []
+        if RUL_CAP_KEY in parent.meta and groups is not None and validation_groups is not None:
+            fitted_cohorts = {name.split("_", 1)[0] for name in np.unique(groups)}
+            missing_cohorts = sorted(fitted_cohorts.difference(parent_metrics["engine_cohort_rmse"]))
+            if missing_cohorts:
+                eligible = ()
+            elif len(parent_metrics["engine_cohort_rmse"]) >= 2:
+                eligible = () if parent.meta.get("c_health_fit_projection") == fit_key else (HEALTH_RECIPE,)
+        available = [action for action in eligible if action not in tested]
         max_tokens = min(160, rnd.max_output_tokens)
         context = {"profile": "C", "round": rnd.round_index, "parent": parent_hash[7:19],
                    "parent_metrics": {key: round(parent_metrics[key], 5) for key in ("rmse", "mae", "overestimate_q99")},
@@ -166,23 +209,29 @@ def train(rnd):
 
         def fit_candidate(old, data, targets, action, _seed):
             trained, losses = continue_parent(old, data, targets, groups, action)
-            if action == CAP_RECIPE:
+            if action in (CAP_RECIPE, TAIL_CAP_RECIPE):
                 trained.meta["c_fit_projection"] = fit_key
+            if action == HEALTH_RECIPE:
+                trained.meta["c_health_fit_projection"] = fit_key
             return trained, losses
 
         _, plan, used_fallback = request_plan(rnd, context, partial(planner_messages, system=SYSTEM), fallback, max_tokens)
+        # RC06 control: measure the tail-weighted capped kernel while it is untried.
+        if TAIL_CAP_RECIPE in available and TAIL_CAP_RECIPE not in plan["actions"]:
+            plan["actions"] = [TAIL_CAP_RECIPE] + plan["actions"][:1]
         trials, artifacts, execution = run_trials(
             rnd, root, cache, plan["actions"], CITY_RECIPES, reuse_only=False, pack_id=pack_id,
             parent_hash=parent_hash, parent=parent, seed=seed, train_projection=fit_key,
-            projection_key=evaluation_key, trainer_id=trainer_id, trainer=fit_candidate, score_projection=scorer,
+            projection_key=evaluation_key, trainer_id=trainer_id, trainer=fit_candidate, score_projection=score_projection,
             x=x, y=y, vx=vx, vy=vy, load_checkpoint=load_checkpoint, prediction_dtype="<f8")
-        candidate = trials[0] if trials else None
-        guard_failures = validation_risk(parent_metrics, candidate) if candidate else {}
+        candidate = min(trials, key=lambda trial: trial["rmse"]) if trials else None
+        guard = health_risk if candidate and candidate["recipe"] == HEALTH_RECIPE else validation_risk
+        guard_failures = guard(parent_metrics, candidate) if candidate else {}
         config = {"profile": "C", "parent_checkpoint_sha256": parent_hash, "parent_metrics": parent_metrics,
                   "plan": plan, "context": context, "planner_fallback": used_fallback, "trials": trials,
                   "execution": execution, "fitting_engine_groups_verified": groups is not None,
                   "fitting_projection_sha256": fit_key, "validation_projection_sha256": validation_key,
-                  "stage_rejections": guard_failures}
+                  "stage_rejections": guard_failures, "health_validation_missing_cohorts": missing_cohorts}
         selected, selected_hash, candidate_bytes = rnd.parent.artifact_id, parent_hash, 0
         measured = None
         if candidate and not guard_failures and parent_metrics["rmse"] - candidate["rmse"] > MIN_GAIN_CYCLES:
@@ -208,7 +257,8 @@ def train(rnd):
                 if parent_metrics["rmse"] - max(candidate["rmse"], measured) > MIN_GAIN_CYCLES:
                     selected, selected_hash = receipt["artifact_id"], digest
         selected_rmse = parent_metrics["rmse"] if selected_hash == parent_hash else measured
-        reason = ("stage_guard" if guard_failures else "no_candidate" if not candidate else
+        reason = ("health_validation_missing_cohorts" if missing_cohorts else
+                  "stage_guard" if guard_failures else "no_candidate" if not candidate else
                   "lower_rmse" if selected_hash != parent_hash else
                   "below_minimum_gain" if candidate["rmse"] >= parent_metrics["rmse"] - MIN_GAIN_CYCLES else
                   "host_metric_unavailable" if measured is None else "host_did_not_confirm_gain")
@@ -232,13 +282,16 @@ def train(rnd):
 @lru_cache(maxsize=1)
 def load_predictor(path):
     model = load_checkpoint(path)
-    return model, compile_regime_kernel(model)
+    return model, compile_regime_kernel(model), compile_health_correction(model)
 
 
 def predict(sample, model_dir):
     if sample.task != "regression" or sample.dataset_key not in (None, "C"):
         raise ValueError("C requires an engine RUL regression request")
     path = Path(os.environ.get("CONTEST_ARTIFACT_PATH", Path(model_dir) / "checkpoint.npz"))
-    model, compiled = load_predictor(path)
+    model, compiled, health = load_predictor(path)
     values = c_features(sample.inputs, model.meta["paths"])
-    return {"value": float(predict_regime_kernel(model, np.asarray([values], dtype=np.float64), compiled)[0])}
+    x = np.asarray([values], dtype=np.float64)
+    forecast = apply_health_correction(x, predict_regime_kernel(model, x, compiled), health)
+    return {"value": float(forecast[0])}
+

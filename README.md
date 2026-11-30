@@ -1,12 +1,9 @@
-# 智训引擎 RC05
+# 智训引擎 RC19 技术说明
 
-RC05 已完成三包各十轮本地镜像续训和独立预测。正式评测历史成绩为 RC04 的 17.038529 / 35。RC05 的平台成绩待验证。
+RC19 基于 RC16，A 气体识别和 B 轴承寿命镜像代码与 RC16 一致。C 发动机寿命沿平台父检查点续训。候选采用时同时核对整体、整机等权误差、发动机子集、寿命段和误差尾部。高寿命区间缩小传感器修正幅度，验证缺组时保留父检查点。预测使用传感器和工况。
 
-- [技术报告](training-records/rc05/technical-report-rc05.md)
-- [十轮验收与模型产物核验](training-records/rc05/verified.json)
-- [漂移对照](training-records/rc05/matched-drift.json)
-- [使用官方 SDK 重建源码](source/PREPARE_OFFICIAL.md)
-- [数据引用](training-records/DATA_SOURCES.md)
-- [RC04 历史记录](training-records/rc04/technical-report-rc04.md)
+三包在 Docker 归档重载后分别完成 10 轮续训和独立预测。C 在第 8 轮采用候选，同一公开投影的 RMSE 从 48.4977 降至 48.3705 循环，NASA 罚分从约 13.62 亿升至 14.59 亿。按整台发动机隔离的两组完整轨迹复核中，RMSE 分别下降 0.17、0.28 循环。失效前截断测试分别下降 1.19、0.74 循环。以上为本地实验数据。
 
-RC05 的原生 SwanLab 记录随团队交接包保存，公开训练链接待团队发布。
+镜像 SHA-256 为 `6781066983105891ee4c7e98766d89aff1853a4da1bfac0aae99c31bbfd7e8ee`。SDK 1.0.4 和数据基线由赛方提供。源码、来源说明和构建步骤见仓库。
+
+[官方构建依赖](source/PREPARE_OFFICIAL.md) · [构建命令](source/README.md) · [数据来源](training-records/DATA_SOURCES.md)
