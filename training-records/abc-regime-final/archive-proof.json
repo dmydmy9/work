@@ -1,0 +1,11 @@
+{
+  "image": "sha256:f18bdbb9f7a50e2f75845bac5bd3aa84c293d91ece37241974eadfea85111238",
+  "tar_sha256": "ccafab220f1cbc996655618e3929cee1b9e85fcf7a43b551319819d7d0cdbc70",
+  "tar_bytes": 69292032,
+  "verified_layers": 15,
+  "source_sha256": "0c6e531230ebac03475b7aeaa71e963548e5828e84944a6ff6326ffcf50c43d4",
+  "changed_only": [
+    "school_c_kernel.py",
+    "school_c_submission.py"
+  ]
+}

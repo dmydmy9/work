@@ -10,6 +10,7 @@ HEALTH_KEY = "c_shared_sensor_health_v1"
 FEATURE_COUNT = 96
 HEALTH_FEATURES = 192
 HEALTH_STRENGTH = .50
+DEFAULT_HEALTH_STRENGTH = {"up": HEALTH_STRENGTH, "down": HEALTH_STRENGTH}
 POSITIVE_TAPER = (100., 180.)
 NEGATIVE_TAPER = (80., 160.)
 
@@ -188,7 +189,8 @@ def fit_health_correction(model, x, targets, engines):
     coefficients = np.linalg.solve(weighted @ design + .002 * len(design) * np.eye(design.shape[1]),
                                    weighted @ (targets - base))
     return {"by_regime": {str(key): [item.tolist() for item in values] for key, values in normalization.items()},
-            "coefficients": coefficients.tolist(), "positive_taper": POSITIVE_TAPER, "negative_taper": NEGATIVE_TAPER}
+            "coefficients": coefficients.tolist(), "positive_taper": POSITIVE_TAPER, "negative_taper": NEGATIVE_TAPER,
+            "strength": DEFAULT_HEALTH_STRENGTH.copy()}
 
 
 def compile_health_correction(model):
@@ -207,29 +209,61 @@ def compile_health_correction(model):
     coefficients = np.asarray(metadata["coefficients"], dtype=np.float64)
     if coefficients.shape != (len(sensors) + HEALTH_FEATURES + 3,) or not np.isfinite(coefficients).all():
         raise ValueError("invalid C shared health weights")
+    local = {int(key): np.asarray(data, dtype=np.float64)
+             for key, data in metadata.get("regime_coefficients", {}).items()}
+    if not local.keys() <= normalized.keys() or any(data.shape != coefficients.shape or not np.isfinite(data).all()
+                                                    for data in local.values()):
+        raise ValueError("invalid C regime health weights")
     tapers = (metadata.get("negative_taper"), metadata.get("positive_taper"))
     for taper, expected in zip(tapers, (NEGATIVE_TAPER, POSITIVE_TAPER), strict=True):
         if taper is not None and tuple(taper) != expected:
             raise ValueError("invalid C sensor correction taper")
-    return settings, sensors, normalized, (*health_basis(len(sensors)), coefficients), tapers
+    strength = metadata.get("strength", DEFAULT_HEALTH_STRENGTH)
+    if (not isinstance(strength, dict) or set(strength) != set(DEFAULT_HEALTH_STRENGTH)
+            or any(type(value) not in (float, int) or not 0 <= value <= 1 for value in strength.values())):
+        raise ValueError("invalid C sensor correction strength")
+    return settings, sensors, normalized, (*health_basis(len(sensors)), coefficients), tapers, (strength["down"], strength["up"]), local
+
+
+def fit_regime_health_coefficients(model, x, targets, engines):
+    settings, sensors, normalization, (frequencies, phase, _), _, _, _ = compile_health_correction(model)
+    regimes = np.rint(x[:, settings]).astype(int)
+    base = predict_regime_kernel(model, x, compile_regime_kernel(model))
+    coefficients = {}
+    for regime in normalization:
+        rows = regimes == regime
+        if np.count_nonzero(rows) < 160 or len(np.unique(engines[rows])) < 5:
+            continue
+        design = health_design(x[rows][:, sensors], regimes[rows], normalization, base[rows], frequencies, phase)
+        _, index, counts = np.unique(engines[rows], return_inverse=True, return_counts=True)
+        weighted = design.T * np.sqrt(np.median(counts) / counts[index])
+        penalty = .002 * len(design) * np.eye(design.shape[1])
+        coefficients[str(regime)] = np.linalg.solve(weighted @ design + penalty,
+                                                     weighted @ (targets[rows] - base[rows])).tolist()
+    return coefficients
 
 
 def apply_health_correction(x, forecasts, compiled):
     if compiled is None:
         return forecasts
-    settings, sensors, normalization, (frequencies, phase, coefficients), tapers = compiled
+    settings, sensors, normalization, (frequencies, phase, coefficients), tapers, strengths, local = compiled
     regimes = np.rint(x[:, settings]).astype(int)
     supported = np.isin(regimes, list(normalization))
     if not supported.any():
         return forecasts
     base = forecasts[supported]
     design = health_design(x[supported][:, sensors], regimes[supported], normalization, base, frequencies, phase)
-    correction = HEALTH_STRENGTH * np.clip(design @ coefficients, -45, 45)
+    correction = design @ coefficients
+    for regime, values in local.items():
+        rows = regimes[supported] == regime
+        if rows.any():
+            correction[rows] = design[rows] @ values
+    correction = np.clip(correction, -45, 45)
     limited = np.zeros_like(correction)
-    for effect, taper in zip((np.minimum(correction, 0), np.maximum(correction, 0)), tapers, strict=True):
+    for effect, taper, strength in zip((np.minimum(correction, 0), np.maximum(correction, 0)), tapers, strengths, strict=True):
         if taper is not None:
             start, stop = taper
             effect *= np.clip((stop - base) / (stop - start), 0, 1)
-        limited += effect
+        limited += effect * strength
     forecasts[supported] = np.maximum(0, base + limited)
     return forecasts

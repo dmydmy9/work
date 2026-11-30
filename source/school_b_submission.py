@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 from time import process_time
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from baselines import model as baseline_model
 from baselines.data import flatten
@@ -20,8 +21,10 @@ from baselines.model import Model
 import numpy as np
 
 from school_b_adaptation import refine_readout, training_bearings, training_bearing_weights
-from school_b_transfer import (B_SHORT_PROTECTION_KEY, B_TRANSFER_DOSE_KEY, MIN_TRANSFER_SNAPSHOTS, check_transfer, fit_conditional_shrink,
-                               fit_short_protection, predict_model, store_transfer_anchor, update_group_shape,
+from school_b_transfer import (B_ANCHOR_KEY, B_PARENT_CEILING_KEY, B_PARTIAL_DOWNSHIFT_KEY, B_SHORT_PROTECTION_KEY,
+                               B_TRANSFER_DOSE_KEY,
+                               MIN_TRANSFER_SNAPSHOTS, check_transfer, fit_conditional_shrink,
+                               fit_short_protection, predict_model, store_partial_parent, store_transfer_anchor, update_group_shape,
                                update_prediction)
 from school_cache import RoundCache, array_digest, check_candidate_upload, file_digest, fingerprint, projection_digest
 from school_planner import history_evidence, planner_messages as structured_messages, rank_untried_actions
@@ -52,6 +55,7 @@ SHRINK_SETTINGS = (.25, .5, .15)
 CALIBRATED_UPDATE = "calibrated-update-1"
 GUARDED_TRANSFER = "transfer-coverage-quarter"
 GUARDED_CENTER = "centered-calibration-quarter"
+PARTIAL_DOWNSHIFT = "partial-endpoint-downshift"
 TRANSFER_RECIPES = {
     "transfer-parent-coverage": ("physical-average", 110, "parent-normalized-max-fitted-rank", 0.70, .025),
     "transfer-two-signal": ("physical-average", 110, "max-fitted-rank", 0.80, .02),
@@ -173,7 +177,8 @@ def score_projection(model, x, y):
 
 def score_city_projection(model, x, y, *, groups):
     score, predicted = score_projection(model, x, y)
-    return {**score, "scope_rmse": scope_rmse(y, predicted, (360, 720), groups)}, predicted
+    return {**score, "scope_rmse": scope_rmse(y, predicted, (360, 720), groups),
+            "short_bands_rmse": scope_rmse(y, predicted, (60, 240))}, predicted
 
 
 def validation_bearings(rows):
@@ -366,6 +371,48 @@ def city_risk(parent, candidate):
     return scope_regressions(parent["scope_rmse"], candidate["scope_rmse"], ratio=1.05, absolute=5.)
 
 
+def save_compact_checkpoint(model, path):
+    temporary = path.with_suffix(".uncompressed.npz")
+    model.save(temporary)
+    with ZipFile(temporary) as original, ZipFile(path, "x") as compact:
+        for entry in original.infolist():
+            compact.writestr(entry, original.read(entry), compress_type=ZIP_DEFLATED)
+    temporary.unlink()
+
+
+def evaluate_partial_downshift(root, cache, parent, base, base_artifact, evaluate, vx, vy, projection_key):
+    """Score a bounded readout of the same genuinely continued candidate."""
+    checkpoint, epochs = base_artifact
+    model = Model.load(checkpoint)
+    if B_ANCHOR_KEY not in model.meta or "school_b_transfer" not in model.meta:
+        return None
+    model.meta[B_PARTIAL_DOWNSHIFT_KEY] = .25
+    if not store_partial_parent(model, parent):
+        return None
+    check_checkpoint(model)
+    key = fingerprint([base["cache"]["training_key"], PARTIAL_DOWNSHIFT, .25, "parent-ceiling"])
+    entry = cache.training(key)
+    if entry is None:
+        output = root / (PARTIAL_DOWNSHIFT + ".npz")
+        save_compact_checkpoint(model, output)
+        details = cache.add_training(key, output, epoch_history=epochs, training_rows=base["training_rows"],
+                                     initial_steps=base["initial_steps"], final_steps=base["final_steps"])
+    else:
+        output, details = entry
+    reused_score = projection_key in details["scores"]
+    if not reused_score:
+        score, prediction = evaluate(model, vx, vy)
+        cache.add_score(details, projection_key, score, array_digest(prediction, "<f8"))
+    evaluation = details["scores"][projection_key]
+    return {**base, **evaluation["metrics"], "recipe": PARTIAL_DOWNSHIFT, "derived_from": base["recipe"],
+            "actual_optimizer_steps": 0, "actual_training_rows": 0,
+            "cache": {"training_key": key, "score_key": fingerprint([key, projection_key]),
+                      "checkpoint_sha256": details["checkpoint_sha256"], "prediction_sha256": evaluation["prediction_sha256"],
+                      "score_first_round": evaluation["round"],
+                      "training_reused_from_round": base["cache"]["training_reused_from_round"] or cache.round_index,
+                      "score_reused_from_round": evaluation["round"] if reused_score else None}}, (output, epochs)
+
+
 def missing_historical_bands(previous, parent_hash, train_projection, current_scopes):
     """Protect previously validated life stages when only evaluation coverage contracts."""
     past_bands = {scope for record in previous
@@ -395,13 +442,29 @@ def train(rnd, *, city_screen=False):
     screened = city_screen and fit_weights is not None
     if city_screen:
         available_recipes = city_trials(available_recipes, parent, grouped=screened)
-    fit_candidate = partial(trainer, fit_weights=fit_weights, fit_groups=fit_groups, fit_projection=train_projection,
-                            city_policy=city_screen)
     validation_rows = list(rnd.data.validation_rows())
     vx, vy, validation_ids, validation_projection = arrays(validation_rows, parent)
     if train_ids & validation_ids:
         raise ValueError("training and validation IDs overlap")
     validation_groups = validation_bearings(validation_rows) if city_screen else None
+    known_bearing_prefix = fit_groups is not None and len(set(fit_groups)) >= 2 and np.min(y) >= 1.
+    missing_near_end = fit_groups is None and np.min(y) >= 60.
+    supported_partial = city_screen and (known_bearing_prefix or missing_near_end)
+    enough_paired_validation = ((validation_groups is not None and len(set(validation_groups)) >= 2)
+                                or (np.count_nonzero(vy < 60.) >= 24 and np.count_nonzero(vy >= 60.) >= 24))
+    partial_applied = supported_partial and B_PARTIAL_DOWNSHIFT_KEY in parent.meta
+    if partial_applied:
+        # Repeating ordinary gradient updates without observed endpoints can undo the guard.
+        available_recipes = {}
+
+    def fit_candidate(model, data, targets, action, seed):
+        adapted, losses = trainer(model, data, targets, action, seed, fit_weights=fit_weights, fit_groups=fit_groups,
+                                  fit_projection=train_projection, city_policy=city_screen)
+        if city_screen and not supported_partial:
+            adapted.meta.pop(B_PARTIAL_DOWNSHIFT_KEY, None)
+            adapted.meta.pop(B_PARENT_CEILING_KEY, None)
+        return adapted, losses
+
     evaluate = partial(score_city_projection, groups=validation_groups) if city_screen else score_projection
     parent_score, parent_prediction = evaluate(parent, vx, vy)
     parent_prediction_hash = array_digest(parent_prediction, "<f8")
@@ -465,6 +528,21 @@ def train(rnd, *, city_screen=False):
         )
         rejected = {trial["recipe"]: city_risk(parent_score, trial) for trial in trials} if city_screen else {}
         best = select_best([trial for trial in trials if not rejected.get(trial["recipe"])])
+        if supported_partial and enough_paired_validation and best:
+            measured_variant = evaluate_partial_downshift(root, cache, parent, best, artifacts[best["recipe"]],
+                                                           evaluate, vx, vy, projection_key)
+            if measured_variant is not None:
+                variant, artifact = measured_variant
+                trials.append(variant)
+                artifacts[PARTIAL_DOWNSHIFT] = artifact
+                limits = scope_regressions(best["short_bands_rmse"], variant["short_bands_rmse"], ratio=1.02, absolute=2.)
+                failures = {**city_risk(parent_score, variant), **city_risk(best, variant),
+                            **{f"local-short:{key}": delta for key, delta in limits.items()}}
+                rejected[PARTIAL_DOWNSHIFT] = failures
+                execution["derived_candidates"] = 1
+                execution["scored_candidates" if variant["cache"]["score_reused_from_round"] is None else "reused_scores"] += 1
+                if not failures and variant[METRIC] < min(best[METRIC], parent_score[METRIC]) - .1:
+                    best = variant
         recipe = best["recipe"] if best else None
         raw_reply = receipt.text if isinstance(receipt.text, str) else ""
         config = {
@@ -479,6 +557,9 @@ def train(rnd, *, city_screen=False):
         if city_screen:
             config.update(fitting_projection_sha256=train_projection, validation_projection_sha256=validation_projection,
                           validation_bearings_verified=validation_groups is not None,
+                          partial_endpoint_guard=bool(partial_applied),
+                          partial_endpoint_evidence=("verified-bearing-prefix" if known_bearing_prefix else
+                                                     "missing-final-60-minutes" if missing_near_end else None),
                           historical_bands_missing=missing_bands,
                           stage_rejections={recipe: failures for recipe, failures in rejected.items() if failures})
         measured = best[METRIC] if best else parent_score[METRIC]
@@ -518,6 +599,7 @@ def train(rnd, *, city_screen=False):
         gain = metric_gain(parent_score[METRIC], measured, DIRECTION) if measured is not None else None
         accepted = submission is not None and gain is not None and gain > METRIC_EPSILON
         why = ("historical_scope_unobserved" if missing_bands else "host_metric_unavailable" if gain is None else
+               "partial_endpoint_guard" if partial_applied else
                "stage_guard" if best is None and trials else
                adoption_reason(best, parent_hash=parent_prediction_hash, gain=gain, accepted=accepted))
         selected_artifact = submission["artifact_id"] if accepted else rnd.parent.artifact_id

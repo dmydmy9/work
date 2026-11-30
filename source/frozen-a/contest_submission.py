@@ -19,6 +19,10 @@ from school_cache import RoundCache, array_digest, check_candidate_upload, file_
 
 TASKS = ("classification",)
 PREDICT_ARGV = ["python3", "/app/harness.py", "predict"]
+SHAPE_KEY = "a_sensor_shape_pair_v1"
+SHAPE_RECIPE = "sensor-shape-pair"
+SHAPE_LABELS = ("Acetaldehyde", "Ethanol")
+SHAPE_MARGIN = .10
 RECIPES = {
     "stable": (4, 0.001, 64, False, 0.0),
     "balanced": (8, 0.0015, 64, True, 0.0),
@@ -54,8 +58,73 @@ def arrays(rows, model, *, provenance=False):
     return matrix, labels, set(seen)
 
 
+def sensor_shape(x, floor):
+    log = np.log(np.maximum(np.abs(x.reshape(-1, 16, 8)), floor))
+    relative = log - np.median(log, axis=1, keepdims=True)
+    kinetics = log[:, :, 2:]
+    kinetics = kinetics - kinetics.mean(axis=2, keepdims=True)
+    return np.column_stack((relative.reshape(len(x), 128), kinetics.reshape(len(x), 96)))
+
+
+def shape_design(x, floor, center, scale):
+    standardized = np.clip((sensor_shape(x, floor) - center) / scale, -5., 5.)
+    return np.column_stack((np.ones(len(x)), standardized))
+
+
+def fit_shape_readout(model, x, y, training_projection):
+    pair = tuple(model.meta["classes"].index(label) for label in SHAPE_LABELS)
+    floor = np.maximum(.001, np.quantile(np.abs(x.reshape(-1, 16, 8)), .05, axis=(0, 1)) * .2)
+    shape = sensor_shape(x, floor)
+    center = np.median(shape, axis=0)
+    low, high = np.quantile(shape, (.25, .75), axis=0)
+    scale = np.maximum(.05, high - low)
+    design = shape_design(x, floor, center, scale)
+    weights = len(y) / (len(model.meta["classes"]) * np.bincount(y)[y])
+    weighted = design.T * weights
+    target = (y == pair[0]).astype(float) - (y == pair[1])
+    penalty = .01 * len(x) * np.eye(design.shape[1])
+    penalty[0, 0] = 0.
+    coefficients = np.linalg.solve(weighted @ design + penalty, weighted @ target)
+    return {"floor": floor.tolist(), "center": center.tolist(), "scale": scale.tolist(),
+            "coefficients": coefficients.tolist(), "training_projection": training_projection}
+
+
+@lru_cache(maxsize=4)
+def compile_shape_readout(model):
+    metadata = model.meta.get(SHAPE_KEY)
+    if metadata is None:
+        return None
+    floor, center, scale, coefficients = (
+        np.asarray(metadata[key], dtype=float) for key in ("floor", "center", "scale", "coefficients"))
+    if (len(model.meta["paths"]) != 128 or floor.shape != (8,) or center.shape != (224,)
+            or scale.shape != (224,) or coefficients.shape != (225,)
+            or not all(np.isfinite(values).all() for values in (floor, center, scale, coefficients))
+            or np.any(floor <= 0) or np.any(scale <= 0)):
+        raise ValueError("invalid A sensor shape readout")
+    pair = tuple(model.meta["classes"].index(label) for label in SHAPE_LABELS)
+    return floor, center, scale, coefficients, pair
+
+
+def predict_probabilities(model, x):
+    probabilities = model.predict(x)
+    shape = compile_shape_readout(model)
+    if shape is None:
+        return probabilities
+    floor, center, scale, coefficients, (aldehyde, ethanol) = shape
+    winner = probabilities.argmax(axis=1)
+    paired = (winner == aldehyde) | (winner == ethanol)
+    if paired.any():
+        rows = np.flatnonzero(paired)
+        margin = shape_design(x[rows], floor, center, scale) @ coefficients
+        swap = rows[((winner[rows] == ethanol) & (margin > SHAPE_MARGIN))
+                    | ((winner[rows] == aldehyde) & (margin < -SHAPE_MARGIN))]
+        probabilities[swap, aldehyde], probabilities[swap, ethanol] = (
+            probabilities[swap, ethanol], probabilities[swap, aldehyde])
+    return probabilities
+
+
 def score_projection(model, x, y):
-    predicted = model.predict(x).argmax(axis=1)
+    predicted = predict_probabilities(model, x).argmax(axis=1)
     count = len(model.meta["classes"])
     matrix = np.bincount(count * y + predicted, minlength=count * count).reshape(count, count)
     denominator = matrix.sum(axis=0) + matrix.sum(axis=1)
@@ -139,6 +208,41 @@ def rank_trials(trials):
                   reverse=True)
 
 
+def shape_trial(root, cache, base, checkpoint, epochs, x, y, vx, vy, fit_key, projection_key, counts):
+    key = fingerprint([base["cache"]["training_key"], SHAPE_RECIPE, fit_key])
+    cached = cache.training(key)
+    if cached is None:
+        model = Model.load(checkpoint)
+        model.meta[SHAPE_KEY] = fit_shape_readout(model, x, y, fit_key)
+        checkpoint = root / (SHAPE_RECIPE + ".npz")
+        model.save(checkpoint)
+        entry = cache.add_training(key, checkpoint, epoch_history=epochs, training_rows=base["training_rows"],
+                                   initial_steps=base["initial_steps"], final_steps=base["final_steps"])
+        counts["fitted_readouts"] += 1
+    else:
+        checkpoint, entry = cached
+        model = None
+        counts["reused_readouts"] += 1
+    evaluation = entry["scores"].get(projection_key)
+    scored_from = evaluation["round"] if evaluation else None
+    if evaluation is None:
+        measured, predicted = score_projection(model or Model.load(checkpoint), vx, vy)
+        cache.add_score(entry, projection_key, measured, array_digest(predicted, "<i8"))
+        evaluation = entry["scores"][projection_key]
+        counts["scored_candidates"] += 1
+    else:
+        counts["reused_scores"] += 1
+    candidate = {**base, **evaluation["metrics"], "recipe": SHAPE_RECIPE, "derived_from": base["recipe"],
+                 "actual_training_rows": 0, "actual_optimizer_steps": 0,
+                 "cache": {"training_key": key, "score_key": fingerprint([key, projection_key]),
+                           "checkpoint_sha256": entry["checkpoint_sha256"],
+                           "prediction_sha256": evaluation["prediction_sha256"],
+                           "training_reused_from_round": base["cache"]["training_reused_from_round"],
+                           "readout_reused_from_round": entry["created_round"] if cached else None,
+                           "score_reused_from_round": scored_from}}
+    return candidate, checkpoint
+
+
 def platform_score(response, local):
     metrics = response.get("summary", {}).get("metrics", {})
     if not isinstance(metrics, dict):
@@ -184,8 +288,9 @@ def train(rnd):
     model_sources = Path(baseline_model.__file__).resolve().parent
     reference = {"numpy": np.__version__, "model": file_digest(model_sources / "model.py"),
                  "data": file_digest(model_sources / "data.py")}
-    trainer_id = fingerprint({"reference": reference, "source": getsource(trainer)})
-    scorer_id = fingerprint({"reference": reference, "source": getsource(score_projection)})
+    trainer_id = fingerprint({"reference": reference, "source": getsource(trainer),
+                              "implementation": file_digest(Path(__file__).resolve())})
+    scorer_id = fingerprint({"reference": reference, "source": getsource(score_projection), "trainer": trainer_id})
     pack_id = fingerprint({"dataset": rnd.dataset_key, "task": parent.meta["task"],
                            "classes": parent.meta["classes"], "features": parent.meta["paths"]})
     projection_key = fingerprint({"validation": validation_projection, "scorer": scorer_id})
@@ -210,7 +315,7 @@ def train(rnd):
             order.append("stable")
         trials, artifacts = [], {}
         counts = dict(trained_candidates=0, reused_candidates=0, scored_candidates=0, reused_scores=0,
-                      training_rows=0, optimizer_steps=0)
+                      training_rows=0, optimizer_steps=0, fitted_readouts=0, reused_readouts=0)
         for recipe in order:
             key = fingerprint({"pack": pack_id, "parent": parent_hash, "recipe": recipe,
                                "parameters": RECIPES[recipe], "training": train_projection,
@@ -250,6 +355,20 @@ def train(rnd):
                                      "score_reused_from_round": score_from}})
             artifacts[recipe] = checkpoint, entry["epoch_history"]
         best = rank_trials(trials)[0]
+        pair = tuple(parent.meta["classes"].index(label) for label in SHAPE_LABELS)
+        paired_support = all(np.count_nonzero(y == label) >= 12 and np.count_nonzero(vy == label) >= 8 for label in pair)
+        if paired_support and parent.meta.get(SHAPE_KEY, {}).get("training_projection") != train_projection:
+            base = best
+            base_checkpoint, base_epochs = artifacts[base["recipe"]]
+            derived, artifact = shape_trial(root, cache, base, base_checkpoint, base_epochs,
+                                            x, y, vx, vy, train_projection, projection_key, counts)
+            regressions = {parent.meta["classes"][label]: derived["class_f1"][label] - base["class_f1"][label]
+                           for label in pair if derived["class_f1"][label] < base["class_f1"][label] - .02}
+            derived["pair_stage_rejections"] = regressions
+            trials.append(derived)
+            artifacts[SHAPE_RECIPE] = artifact, base_epochs
+            if not regressions and derived["macro_f1"] > base["macro_f1"] + 1e-6:
+                best = derived
         recipe = best["recipe"]
         checkpoint, epochs = artifacts[recipe]
         candidate_dir = root / recipe
@@ -313,7 +432,7 @@ def predict(sample, model_dir):
     paths, values = flatten(sample.inputs)
     if paths != model.meta["paths"]:
         raise ValueError("prediction features do not match the checkpoint")
-    scores = model.predict(np.asarray([values], dtype=np.float64))[0]
+    scores = predict_probabilities(model, np.asarray([values], dtype=np.float64))[0]
     best = int(scores.argmax())
     if np.count_nonzero(scores == scores[best]) > 1:
         scores[scores == scores[best]] = np.nextafter(scores[best], 0)

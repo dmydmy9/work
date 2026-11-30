@@ -1,5 +1,6 @@
 ﻿"""Continue the official C-MAPSS MLP through contest SDK rounds."""
 
+from copy import copy, deepcopy
 from functools import lru_cache, partial
 import json
 import math
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import process_time
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from baselines import model as baseline_model
 from baselines.data import flatten
@@ -14,9 +16,10 @@ from baselines.model import Model
 import numpy as np
 
 from school_c_recipes import CAP_RECIPE, HEALTH_RECIPE, TAIL_CAP_RECIPE, CITY_RECIPES, continue_parent, group_ids, metrics
-from school_c_kernel import (RUL_CAP_KEY, SETTINGS_PATH, apply_health_correction, compile_health_correction,
-                             compile_regime_kernel, predict_regime_kernel, validate_rul_caps)
-from school_cache import RoundCache, check_candidate_upload, file_digest, fingerprint, projection_digest
+from school_c_kernel import (DEFAULT_HEALTH_STRENGTH, HEALTH_KEY, RUL_CAP_KEY, SETTINGS_PATH, apply_health_correction, compile_health_correction,
+                             compile_regime_kernel, fit_health_correction, fit_regime_health_coefficients,
+                             predict_regime_kernel, validate_rul_caps)
+from school_cache import RoundCache, array_digest, check_candidate_upload, file_digest, fingerprint, projection_digest
 from school_planner import history_evidence, planner_messages, rank_untried_actions
 from school_runtime import request_plan, run_trials, scope_regressions, scope_rmse, write_candidate
 
@@ -40,7 +43,15 @@ SYSTEM = ("Plan one C-MAPSS continuation experiment from the supplied checkpoint
           "Keep each statement under 12 words.")
 MIN_GAIN_CYCLES = .025
 VALIDATION_RUL_BOUNDARIES = (30, 90, 180)
+HEALTH_VARIANTS = {HEALTH_RECIPE: DEFAULT_HEALTH_STRENGTH,
+                   "shared-sensor-health-quarter": {"up": .25, "down": .25},
+                   "shared-sensor-health-down-quarter": {"up": .50, "down": .25}}
 C_PATHS = flatten({"sensors": [0] * 21, "settings": [0] * 3})[0]
+SCOPED_HEALTH_RECIPE = "scoped-sensor-health-1"
+LOCAL_HEALTH_RECIPE = "scoped-regime-residual"
+SCOPED_HEALTH_KEY = "c_scoped_health_parent_v1"
+CITY_RECIPES[SCOPED_HEALTH_RECIPE] = (1, .00000025, False)
+DESCRIPTIONS[SCOPED_HEALTH_RECIPE] = "continue only operating regimes supported by this validation projection"
 
 
 def c_features(inputs, expected_paths):
@@ -79,9 +90,66 @@ def read_projection(rows, model):
     return x, y, tuple(ids), projection_digest(x, y, ids, target_dtype="<f8")
 
 
+def operating_regimes(model, x):
+    return np.rint(x[:, model.meta["paths"].index(SETTINGS_PATH)]).astype(int)
+
+
+@lru_cache(maxsize=4)
+def scoped_parent(model):
+    state = model.meta.get(SCOPED_HEALTH_KEY)
+    if state is None:
+        return None
+    coverage = state["regimes"]
+    weights = state["parent_params"]
+    if (not coverage or len(coverage) != len(set(coverage)) or any(type(code) is not int for code in coverage)
+            or set(weights) != set(model.params) or HEALTH_KEY not in model.meta):
+        raise ValueError("invalid C scoped health state")
+    reference = copy(model)
+    reference.params = {name: np.asarray(data, dtype=np.float64) for name, data in weights.items()}
+    if any(values.shape != model.params[name].shape or not np.isfinite(values).all()
+           for name, values in reference.params.items()):
+        raise ValueError("invalid C scoped parent tensors")
+    return tuple(coverage), reference
+
+
+def predict_values(model, x, compiled, health):
+    scope = scoped_parent(model)
+    if scope is None:
+        return apply_health_correction(x, predict_regime_kernel(model, x, compiled), health)
+    coverage, reference = scope
+    selected = np.isin(operating_regimes(model, x), coverage)
+    prediction = np.empty(len(x), dtype=np.float64)
+    if selected.any():
+        active = x[selected]
+        prediction[selected] = apply_health_correction(active, predict_regime_kernel(model, active, compiled), health)
+    outside = ~selected
+    if outside.any():
+        prediction[outside] = predict_regime_kernel(reference, x[outside], compiled)
+    return prediction
+
+
+def scoped_regimes(model, x, groups, vx, validation_groups, missing_cohorts):
+    fit_regimes, validation_regimes = operating_regimes(model, x), operating_regimes(model, vx)
+    uncovered = np.asarray([name.split("_", 1)[0] in missing_cohorts for name in groups])
+    possible = np.setdiff1d(np.unique(validation_regimes), np.unique(fit_regimes[uncovered]))
+    return [int(code) for code in possible if np.count_nonzero(fit_regimes == code) >= 160
+            and np.count_nonzero(validation_regimes == code) >= 48
+            and len(np.unique(validation_groups[validation_regimes == code])) >= 5]
+
+
+def fit_scoped_health(parent, x, y, groups, scope):
+    model = deepcopy(parent)
+    epochs, rate, _ = CITY_RECIPES[SCOPED_HEALTH_RECIPE]
+    model.meta.update(learning_rate=rate, batch_size=256)
+    losses = model.fit(x, y, epochs)
+    model.meta[HEALTH_KEY] = fit_health_correction(model, x, y, groups)
+    model.meta[SCOPED_HEALTH_KEY] = {"regimes": list(scope),
+                                    "parent_params": {name: v.tolist() for name, v in parent.params.items()}}
+    return model, losses
+
+
 def scorer(model, x, y, *, engines=None):
-    prediction = apply_health_correction(x, predict_regime_kernel(model, x, compile_regime_kernel(model)),
-                                         compile_health_correction(model))
+    prediction = predict_values(model, x, compile_regime_kernel(model), compile_health_correction(model))
     if not np.isfinite(prediction).all():
         raise ValueError("C predictions must be finite")
     regimes = np.rint(x[:, model.meta["paths"].index(SETTINGS_PATH)]).astype(int)
@@ -133,6 +201,86 @@ def health_risk(parent, candidate):
     if underestimate > max(2., .05 * parent["underestimate_q99"]):
         failures["underestimate_q99"] = underestimate
     return failures
+
+
+def extend_health_trials(root, trials, artifacts, execution, evaluate, vx, vy, projection_key, round_index):
+    base = next((trial for trial in trials if trial["recipe"] == HEALTH_RECIPE), None)
+    if base is None:
+        return
+    checkpoint, history = artifacts[HEALTH_RECIPE]
+    model = Model.load(checkpoint)
+    health = model.meta[HEALTH_KEY]
+    base["health_strength"] = dict(health.get("strength", DEFAULT_HEALTH_STRENGTH))
+    for name, strength in HEALTH_VARIANTS.items():
+        if name == HEALTH_RECIPE:
+            continue
+        model.meta[HEALTH_KEY] = {**health, "strength": strength.copy()}
+        result, prediction = evaluate(model, vx, vy)
+        variant = root / (name + ".npz")
+        model.save(variant)
+        base_cache = base["cache"]
+        receipt = {**base_cache, "checkpoint_sha256": file_digest(variant),
+                   "prediction_sha256": array_digest(prediction, "<f8"),
+                   "score_key": fingerprint([base_cache["training_key"], projection_key, strength]),
+                   "score_first_round": round_index, "score_reused_from_round": None,
+                   "training_reused_from_round": base_cache["training_reused_from_round"] or round_index}
+        trials.append({**base, **result, "recipe": name, "health_strength": strength.copy(), "cache": receipt,
+                       "actual_optimizer_steps": 0, "actual_training_rows": 0})
+        artifacts[name] = variant, history
+        execution["scored_candidates"] += 1
+    execution["derived_candidates"] = len(HEALTH_VARIANTS) - 1
+
+
+def extend_scoped_health(root, trials, artifacts, execution, evaluate, x, y, groups, vx, vy,
+                         projection_key, round_index):
+    base = next((trial for trial in trials if trial["recipe"] == SCOPED_HEALTH_RECIPE), None)
+    if base is None:
+        return
+    checkpoint, history = artifacts[SCOPED_HEALTH_RECIPE]
+    model = Model.load(checkpoint)
+    coefficients = fit_regime_health_coefficients(model, x, y, groups)
+    if not coefficients:
+        return
+    model.meta[HEALTH_KEY]["regime_coefficients"] = coefficients
+    stats, prediction = evaluate(model, vx, vy)
+    failures = {}
+    for name, value in stats["engine_cohort_rmse"].items():
+        if value > base["engine_cohort_rmse"][name] + .02:
+            failures[name] = value - base["engine_cohort_rmse"][name]
+    if stats["nasa_score"] > base["nasa_score"]:
+        failures["nasa_vs_shared"] = stats["nasa_score"] - base["nasa_score"]
+    raw = root / "scoped-regime-raw.npz"
+    variant = root / (LOCAL_HEALTH_RECIPE + ".npz")
+    model.save(raw)
+    with ZipFile(raw) as original, ZipFile(variant, "x") as packed:
+        for entry in original.infolist():
+            packed.writestr(entry, original.read(entry), compress_type=ZIP_DEFLATED)
+    base_cache = base["cache"]
+    receipt = {**base_cache, "checkpoint_sha256": file_digest(variant),
+               "prediction_sha256": array_digest(prediction, "<f8"),
+               "score_key": fingerprint([base_cache["training_key"], projection_key, LOCAL_HEALTH_RECIPE]),
+               "score_first_round": round_index, "score_reused_from_round": None,
+               "training_reused_from_round": base_cache["training_reused_from_round"] or round_index}
+    trials.append({**base, **stats, "recipe": LOCAL_HEALTH_RECIPE, "cache": receipt, "local_route_guard": failures,
+                   "actual_optimizer_steps": 0, "actual_training_rows": 0})
+    artifacts[LOCAL_HEALTH_RECIPE] = variant, history
+    execution["scored_candidates"] += 1
+    execution["derived_candidates"] = 1
+
+
+def select_candidate(parent_metrics, trials):
+    eligible = []
+    for trial in trials:
+        health = trial["recipe"] in (*HEALTH_VARIANTS, SCOPED_HEALTH_RECIPE, LOCAL_HEALTH_RECIPE)
+        guard = health_risk if health else validation_risk
+        failures = {**guard(parent_metrics, trial), **trial.get("local_route_guard", {})}
+        trial["stage_rejections"] = failures
+        trial["local_gain"] = parent_metrics["rmse"] - trial["rmse"]
+        trial["validation_status"] = ("stage_guard" if failures else "below_minimum_gain"
+                                      if trial["local_gain"] <= MIN_GAIN_CYCLES else "eligible")
+        if trial["validation_status"] == "eligible":
+            eligible.append(trial)
+    return min(eligible, key=lambda trial: trial["rmse"], default=None)
 
 
 def fallback(context):
@@ -191,11 +339,18 @@ def train(rnd):
         tested = {item["action"] for item in evidence["current"]}
         eligible = PREFERENCES
         missing_cohorts = []
+        scope = []
+        if SCOPED_HEALTH_KEY in parent.meta and (groups is None or validation_groups is None):
+            eligible = ()
         if RUL_CAP_KEY in parent.meta and groups is not None and validation_groups is not None:
             fitted_cohorts = {name.split("_", 1)[0] for name in np.unique(groups)}
             missing_cohorts = sorted(fitted_cohorts.difference(parent_metrics["engine_cohort_rmse"]))
             if missing_cohorts:
                 eligible = ()
+                if HEALTH_KEY not in parent.meta and len(parent_metrics["engine_cohort_rmse"]) >= 2:
+                    scope = scoped_regimes(parent, x, groups, vx, validation_groups, missing_cohorts)
+                    if scope:
+                        eligible = (SCOPED_HEALTH_RECIPE,)
             elif len(parent_metrics["engine_cohort_rmse"]) >= 2:
                 eligible = () if parent.meta.get("c_health_fit_projection") == fit_key else (HEALTH_RECIPE,)
         available = [action for action in eligible if action not in tested]
@@ -206,35 +361,48 @@ def train(rnd):
                    "available": {action: DESCRIPTIONS[action] for action in available},
                    "budget": {"actions": 1, "max_output_tokens": max_tokens, "wall_seconds": rnd.wall_seconds}}
         cache = RoundCache(state, rnd.round_index)
+        fit_x, fit_y, fit_groups = x, y, groups
+        if scope:
+            scoped = np.isin(operating_regimes(parent, x), scope)
+            fit_x, fit_y, fit_groups = x[scoped], y[scoped], groups[scoped]
 
         def fit_candidate(old, data, targets, action, _seed):
+            if action == SCOPED_HEALTH_RECIPE:
+                return fit_scoped_health(old, data, targets, fit_groups, scope)
             trained, losses = continue_parent(old, data, targets, groups, action)
             if action in (CAP_RECIPE, TAIL_CAP_RECIPE):
                 trained.meta["c_fit_projection"] = fit_key
             if action == HEALTH_RECIPE:
                 trained.meta["c_health_fit_projection"] = fit_key
+                trained.meta.pop(SCOPED_HEALTH_KEY, None)
             return trained, losses
 
         _, plan, used_fallback = request_plan(rnd, context, partial(planner_messages, system=SYSTEM), fallback, max_tokens)
         # RC06 control: measure the tail-weighted capped kernel while it is untried.
         if TAIL_CAP_RECIPE in available and TAIL_CAP_RECIPE not in plan["actions"]:
             plan["actions"] = [TAIL_CAP_RECIPE] + plan["actions"][:1]
+        if SCOPED_HEALTH_RECIPE in available and not plan["actions"]:
+            plan["actions"] = [SCOPED_HEALTH_RECIPE]
         trials, artifacts, execution = run_trials(
-            rnd, root, cache, plan["actions"], CITY_RECIPES, reuse_only=False, pack_id=pack_id,
+            rnd, root, cache, plan["actions"], CITY_RECIPES, reuse_only=False, pack_id=fingerprint([pack_id, scope]),
             parent_hash=parent_hash, parent=parent, seed=seed, train_projection=fit_key,
             projection_key=evaluation_key, trainer_id=trainer_id, trainer=fit_candidate, score_projection=score_projection,
-            x=x, y=y, vx=vx, vy=vy, load_checkpoint=load_checkpoint, prediction_dtype="<f8")
-        candidate = min(trials, key=lambda trial: trial["rmse"]) if trials else None
-        guard = health_risk if candidate and candidate["recipe"] == HEALTH_RECIPE else validation_risk
-        guard_failures = guard(parent_metrics, candidate) if candidate else {}
+            x=fit_x, y=fit_y, vx=vx, vy=vy, load_checkpoint=load_checkpoint, prediction_dtype="<f8")
+        extend_health_trials(root, trials, artifacts, execution, score_projection, vx, vy, evaluation_key, rnd.round_index)
+        if scope:
+            extend_scoped_health(root, trials, artifacts, execution, score_projection, fit_x, fit_y, fit_groups,
+                                 vx, vy, evaluation_key, rnd.round_index)
+        candidate = select_candidate(parent_metrics, trials)
+        guard_failures = {trial["recipe"]: trial["stage_rejections"] for trial in trials if trial["stage_rejections"]}
         config = {"profile": "C", "parent_checkpoint_sha256": parent_hash, "parent_metrics": parent_metrics,
                   "plan": plan, "context": context, "planner_fallback": used_fallback, "trials": trials,
                   "execution": execution, "fitting_engine_groups_verified": groups is not None,
                   "fitting_projection_sha256": fit_key, "validation_projection_sha256": validation_key,
-                  "stage_rejections": guard_failures, "health_validation_missing_cohorts": missing_cohorts}
+                  "stage_rejections": guard_failures, "health_validation_missing_cohorts": missing_cohorts,
+                  "scoped_health_regimes": scope}
         selected, selected_hash, candidate_bytes = rnd.parent.artifact_id, parent_hash, 0
         measured = None
-        if candidate and not guard_failures and parent_metrics["rmse"] - candidate["rmse"] > MIN_GAIN_CYCLES:
+        if candidate:
             recipe = candidate["recipe"]
             checkpoint, losses = artifacts[recipe]
             candidate_dir = root / "candidate"
@@ -257,17 +425,18 @@ def train(rnd):
                 if parent_metrics["rmse"] - max(candidate["rmse"], measured) > MIN_GAIN_CYCLES:
                     selected, selected_hash = receipt["artifact_id"], digest
         selected_rmse = parent_metrics["rmse"] if selected_hash == parent_hash else measured
-        reason = ("health_validation_missing_cohorts" if missing_cohorts else
-                  "stage_guard" if guard_failures else "no_candidate" if not candidate else
+        reason = ("health_validation_missing_cohorts" if missing_cohorts and not scope and not trials else
+                  "no_candidate" if not trials else
+                  "stage_guard" if candidate is None and len(guard_failures) == len(trials) else
+                  "below_minimum_gain" if candidate is None else
                   "lower_rmse" if selected_hash != parent_hash else
-                  "below_minimum_gain" if candidate["rmse"] >= parent_metrics["rmse"] - MIN_GAIN_CYCLES else
                   "host_metric_unavailable" if measured is None else "host_did_not_confirm_gain")
         config.update({"selected_checkpoint_sha256": selected_hash, "selected_rmse": selected_rmse,
                        "host_candidate_rmse": measured, "adoption_reason": reason, "minimum_gain_cycles": MIN_GAIN_CYCLES,
                        "cpu_seconds": process_time() - started})
         outcomes = [{"action": trial["recipe"], "gain": parent_metrics["rmse"] - trial["rmse"],
                      "rmse": trial["rmse"], "first_round": rnd.round_index,
-                     "stage_safe": not bool(guard_failures)} for trial in trials]
+                     "stage_safe": not bool(trial["stage_rejections"])} for trial in trials]
         events.append({"parent": parent_hash, "training": fit_key, "validation": evaluation_key, "seed": seed,
                        "outcomes": outcomes, "configuration": {"plan": plan, "selected_rmse": selected_rmse}})
         decision_file.write_text(json.dumps(events[-10:], allow_nan=False), encoding="utf-8")
@@ -292,6 +461,6 @@ def predict(sample, model_dir):
     model, compiled, health = load_predictor(path)
     values = c_features(sample.inputs, model.meta["paths"])
     x = np.asarray([values], dtype=np.float64)
-    forecast = apply_health_correction(x, predict_regime_kernel(model, x, compiled), health)
+    forecast = predict_values(model, x, compiled, health)
     return {"value": float(forecast[0])}
 

@@ -1,0 +1,172 @@
+{
+  "A": {
+    "a-shape-drift-control": {
+      "ten_round_mean_gain": 0.009659956770301015,
+      "worst_stage_gain": -0.0018711144082768083,
+      "stages": {
+        "initial": 0.02156200276486897,
+        "recovery": -0.0018711144082768083,
+        "sensor-drift": 0.009381725658308415
+      },
+      "retention": 0.9417711263533098
+    },
+    "a-shape-drift-global": {
+      "ten_round_mean_gain": 0.15615055939483552,
+      "worst_stage_gain": 0.08543361054337428,
+      "stages": {
+        "initial": 0.22439911016604763,
+        "recovery": 0.1821912737589051,
+        "sensor-drift": 0.08543361054337428
+      },
+      "retention": 1.0
+    }
+  },
+  "B named": {
+    "b-late-challenge-control": {
+      "ten_round_mean_gain": 0.017690371688862748,
+      "worst_stage_gain": -0.008292823045056075,
+      "stages": {
+        "initial": 0.05267978220866762,
+        "recovery": -0.002978980936958253,
+        "shifted": -0.008292823045056075
+      },
+      "retention": 0.9644755538900709
+    },
+    "b-late-challenge-ceiling-v2": {
+      "ten_round_mean_gain": 0.03587553670044243,
+      "worst_stage_gain": 0.01595406363705017,
+      "stages": {
+        "initial": 0.05267978220866762,
+        "recovery": 0.033391349086201116,
+        "shifted": 0.01595406363705017
+      },
+      "retention": 1.0
+    }
+  },
+  "B anonymous": {
+    "b-anonymous-challenge-control": {
+      "ten_round_mean_gain": 0.017855584425323277,
+      "worst_stage_gain": -0.005360547430239615,
+      "stages": {
+        "initial": 0.05267978220866762,
+        "recovery": -0.005360547430239615,
+        "shifted": -0.005360547430239615
+      },
+      "retention": 0.9646774426290037
+    },
+    "b-anonymous-challenge-ceiling-v2": {
+      "ten_round_mean_gain": 0.04114783485747494,
+      "worst_stage_gain": 0.03345986995667982,
+      "stages": {
+        "initial": 0.05267978220866762,
+        "recovery": 0.03345986995667982,
+        "shifted": 0.03345986995667982
+      },
+      "retention": 1.0
+    }
+  },
+  "B new bearing": {
+    "b-new-bearing-endpoint-city-rc19": {
+      "ten_round_mean_gain": 0.04836897426589769,
+      "worst_stage_gain": 0.04549510230405107,
+      "stages": {
+        "initial": 0.05267978220866762,
+        "recovery": 0.04549510230405107,
+        "shifted": 0.04549510230405107
+      },
+      "retention": 1.0
+    },
+    "b-new-bearing-endpoint-b-parent-ceiling": {
+      "ten_round_mean_gain": 0.057960714164214056,
+      "worst_stage_gain": 0.05267978220866762,
+      "stages": {
+        "initial": 0.05267978220866762,
+        "recovery": 0.06148133546791168,
+        "shifted": 0.06148133546791168
+      },
+      "retention": 1.0
+    }
+  },
+  "B alternate fitting split": {
+    "b-independent-endpoint-city-rc19": {
+      "ten_round_mean_gain": 0.0,
+      "worst_stage_gain": 0.0,
+      "stages": {
+        "initial": 0.0,
+        "recovery": 0.0,
+        "shifted": 0.0
+      },
+      "retention": 1.0
+    },
+    "b-independent-endpoint-b-parent-ceiling": {
+      "ten_round_mean_gain": 0.0,
+      "worst_stage_gain": 0.0,
+      "stages": {
+        "initial": 0.0,
+        "recovery": 0.0,
+        "shifted": 0.0
+      },
+      "retention": 1.0
+    }
+  },
+  "C": {
+    "rc19-reloaded-drift": {
+      "ten_round_mean_gain": 0.10435660155059531,
+      "worst_stage_gain": 0.05926719761406252,
+      "stages": {
+        "initial": 0.1526312781597442,
+        "recovery": 0.08507977000826294,
+        "shifted": 0.05926719761406252
+      },
+      "retention": 1.0
+    },
+    "abc-reloaded-C": {
+      "ten_round_mean_gain": 0.10487821700116232,
+      "worst_stage_gain": 0.06101073127645329,
+      "stages": {
+        "initial": 0.1526312781597442,
+        "recovery": 0.08507495451442881,
+        "shifted": 0.06101073127645329
+      },
+      "retention": 1.0
+    },
+    "abc-regime-reloaded-C": {
+      "ten_round_mean_gain": 0.10554893511354839,
+      "worst_stage_gain": 0.062896432102311,
+      "stages": {
+        "initial": 0.1526312781597442,
+        "recovery": 0.08542498072985805,
+        "shifted": 0.062896432102311
+      },
+      "retention": 1.0
+    }
+  },
+  "C shifted paired": {
+    "scores_in_order_rc19_shared_local": [
+      {
+        "rmse": 50.8832576279495,
+        "nasa": 1178460989.5445287
+      },
+      {
+        "rmse": 50.788951707818484,
+        "nasa": 1230922591.739637
+      },
+      {
+        "rmse": 50.6869561138645,
+        "nasa": 1213040925.1139927
+      }
+    ],
+    "engines": 76,
+    "ci_95_improvement_cycles_rc19_vs_local_and_shared_vs_local": [
+      [
+        0.021390408004339716,
+        0.4061709454193672
+      ],
+      [
+        0.05711744092667566,
+        0.16036626099415727
+      ]
+    ],
+    "resamples": 10000
+  }
+}

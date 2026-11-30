@@ -1,6 +1,6 @@
 """Train-only vibration transfer and independent prediction for the school B model."""
 from base64 import b64decode, b64encode
-from copy import deepcopy
+from copy import copy, deepcopy
 from functools import lru_cache
 import json
 import math
@@ -19,6 +19,9 @@ MIN_TRANSFER_SNAPSHOTS = 6
 B_ANCHOR_KEY = "school_b_transfer_anchor"
 B_SHORT_PROTECTION_KEY = "school_b_short_protection"
 B_TRANSFER_DOSE_KEY = "school_b_transfer_dose"
+B_PARTIAL_DOWNSHIFT_KEY = "school_b_partial_endpoint_downshift"
+B_PARENT_CEILING_KEY = "school_b_partial_endpoint_parent"
+B_PARENT_CEILING_MAX_BYTES = 2 * 1024 * 1024
 BAND_ENERGIES = ("band1_energy_0_2k", "band2_energy_2k_6k", "band3_energy_6k_12k")
 
 
@@ -191,14 +194,33 @@ def anchor_prediction(model, x):
 def apply_anchor_protection(model, x, prediction):
     boundary = model.meta.get(B_SHORT_PROTECTION_KEY)
     dose = model.meta.get(B_TRANSFER_DOSE_KEY)
-    if boundary is None and dose is None:
+    partial_downshift = model.meta.get(B_PARTIAL_DOWNSHIFT_KEY)
+    if boundary is None and dose is None and partial_downshift is None:
         return prediction
     anchor = anchor_prediction(model, x)
     if boundary is not None:
         prediction = short_protected_prediction(anchor, prediction, boundary)
     if dose is not None:
         prediction = anchor + dose * (prediction - anchor)
+    if partial_downshift is not None:
+        prediction = prediction + partial_downshift * np.minimum(anchor - prediction, 0.)
     return prediction
+
+
+def store_partial_parent(candidate, parent):
+    if B_PARENT_CEILING_KEY in parent.meta:
+        raise ValueError("cannot nest B partial endpoint parent references")
+    snapshot = {
+        "meta": deepcopy(parent.meta),
+        "params": {name: array.tolist() for name, array in parent.params.items()},
+        "mean": parent.mean.tolist(),
+        "scale": parent.scale.tolist(),
+    }
+    raw = json.dumps(snapshot, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
+    if len(raw) > B_PARENT_CEILING_MAX_BYTES:
+        return False
+    candidate.meta[B_PARENT_CEILING_KEY] = b64encode(zlib.compress(raw, level=9)).decode("ascii")
+    return True
 
 
 def empirical_rank(knots, values):
@@ -295,6 +317,32 @@ def check_transfer(parent):
     dose = meta.get(B_TRANSFER_DOSE_KEY)
     if dose is not None and (anchor is None or type(dose) not in (int, float) or not 0 < dose <= 1):
         raise ValueError("invalid B transfer dose")
+    downshift = meta.get(B_PARTIAL_DOWNSHIFT_KEY)
+    if downshift is not None and (anchor is None or type(downshift) not in (int, float) or not 0 < downshift <= 1):
+        raise ValueError("invalid B partial endpoint correction")
+    encoded_snapshot = meta.get(B_PARENT_CEILING_KEY)
+    if encoded_snapshot is not None:
+        if downshift is None or not isinstance(encoded_snapshot, str):
+            raise ValueError("invalid B partial endpoint parent reference")
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(b64decode(encoded_snapshot, validate=True), B_PARENT_CEILING_MAX_BYTES + 1)
+        if len(raw) > B_PARENT_CEILING_MAX_BYTES or not decoder.eof or decoder.unused_data:
+            raise ValueError("invalid B partial endpoint parent reference size")
+        snapshot = json.loads(raw)
+        if (not isinstance(snapshot, dict)
+                or set(snapshot) != {"meta", "params", "mean", "scale"}
+                or not isinstance(snapshot["meta"], dict) or B_PARENT_CEILING_KEY in snapshot["meta"]
+                or snapshot["meta"].get("paths") != meta["paths"]
+                or not isinstance(snapshot["params"], dict) or set(snapshot["params"]) != set(parent.params)):
+            raise ValueError("invalid B partial endpoint parent reference")
+        reference = copy(parent)
+        reference.meta = snapshot["meta"]
+        reference.params = {name: np.asarray(values, dtype=float) for name, values in snapshot["params"].items()}
+        reference.mean = np.asarray(snapshot["mean"], dtype=float)
+        reference.scale = np.asarray(snapshot["scale"], dtype=float)
+        reference.validate()
+        check_transfer(reference)
+        parent.partial_endpoint_parent = reference
     strategy=meta.get("school_b_prediction")
     shrink = meta.get("school_b_conditional_shrink")
     if shrink is not None:
@@ -348,6 +396,14 @@ def check_transfer(parent):
 
 
 def predict_model(model, x):
+    prediction = predict_uncapped(model, x)
+    if B_PARENT_CEILING_KEY in model.meta:
+        parent_prediction = predict_uncapped(model.partial_endpoint_parent, x)
+        prediction = np.minimum(prediction, parent_prediction)
+    return prediction
+
+
+def predict_uncapped(model, x):
     strategy=model.meta.get("school_b_prediction")
     if strategy is None:
         return model.predict(x)
