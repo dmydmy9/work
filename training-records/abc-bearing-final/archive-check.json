@@ -1,0 +1,10 @@
+{
+  "docker_image_id": "sha256:91691e0b46393f358577d3fd4080520038edd9153780aad0bfe50ef17941660a",
+  "platform": "linux/amd64",
+  "tag": "zhixun-harness:abc-bearing-paired-final",
+  "docker_save_sha256": "06245edc019b6959cb6e0b7c577a62362f6213922798cc535ea38a8163315b88",
+  "docker_save_bytes": 69293568,
+  "verified_layers": 15,
+  "verified_application_file_count": 19,
+  "source_sha256": "3caa5fd345ab0cc64149a063ef7175a5a430e93c5765107151f155fc1f1be6b8"
+}

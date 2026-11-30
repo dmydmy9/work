@@ -1,0 +1,108 @@
+{
+  "public-single": {
+    "fields": [
+      "image",
+      "plan",
+      "selected",
+      "metrics",
+      "execution",
+      "trials",
+      "fit_sha",
+      "validation_sha"
+    ],
+    "record_sha256": "ded76cb042d8317b85c1d470dc9497bcfa21a096c80138552875cbc902f4958b"
+  },
+  "public-dual": {
+    "fields": [
+      "image",
+      "plan",
+      "selected",
+      "metrics",
+      "execution",
+      "trials",
+      "fit_sha",
+      "validation_sha"
+    ],
+    "record_sha256": "da1ab6ac09f09c32b45b2babbf540307bd3555ee033eddc8c83f7e4cfbfee1c0"
+  },
+  "public-ten": {
+    "fields": [
+      "mode",
+      "image",
+      "rounds"
+    ],
+    "record_sha256": "4d93e8010172970f6a3d6a314581e01722924b8260463febf83e3a78351fcc99"
+  },
+  "verified-B": {
+    "fields": [
+      "final_checkpoint_sha256",
+      "first_nonnegative_phase_round",
+      "image",
+      "mean_relative_rmse_gain",
+      "minimum_history_retention",
+      "pack",
+      "protocol_sha256",
+      "rounds",
+      "total_wall_seconds",
+      "worst_phase_mean_gain"
+    ],
+    "record_sha256": "941688baff1042d03e5c5b192d75c8280b7bc93702974561c1e39b78aa9f454b"
+  },
+  "verified-separate-B": {
+    "fields": [
+      "final_checkpoint_sha256",
+      "first_nonnegative_phase_round",
+      "image",
+      "mean_relative_rmse_gain",
+      "minimum_history_retention",
+      "pack",
+      "protocol_sha256",
+      "rounds",
+      "total_wall_seconds",
+      "worst_phase_mean_gain"
+    ],
+    "record_sha256": "8171762fffac65a4b6095e1d1749fdcd180bede0eed7f3ddd9a8829556fd5b19"
+  },
+  "verified-refit-B": {
+    "fields": [
+      "final_checkpoint_sha256",
+      "first_nonnegative_phase_round",
+      "image",
+      "mean_relative_rmse_gain",
+      "minimum_history_retention",
+      "pack",
+      "protocol_sha256",
+      "rounds",
+      "total_wall_seconds",
+      "worst_phase_mean_gain"
+    ],
+    "record_sha256": "662a45d3cacc9516ccefacdec6b455e26676d829db58f8f0da789fd9b631d951"
+  },
+  "verified-C": {
+    "fields": [
+      "final_checkpoint_sha256",
+      "first_nonnegative_phase_round",
+      "image",
+      "mean_relative_rmse_gain",
+      "minimum_history_retention",
+      "pack",
+      "protocol_sha256",
+      "rounds",
+      "total_wall_seconds",
+      "worst_phase_mean_gain"
+    ],
+    "record_sha256": "914c3c4fa235f5a08b456da5620918199620ec1f2118e97fee3c8f9275e2454d"
+  },
+  "verified-A": {
+    "fields": [
+      "final",
+      "image",
+      "official",
+      "projections",
+      "reply_source",
+      "rounds",
+      "selected"
+    ],
+    "record_sha256": "3adf1be9c9c61f7b7badd56e18c4c16b7c6b21eeb06151a2ac5a0bcfdf856ac6"
+  }
+}

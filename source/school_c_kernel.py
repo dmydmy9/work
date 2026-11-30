@@ -7,7 +7,8 @@ SETTINGS_PATH = '[["key","settings"],["index",0]]'
 METADATA_KEY = "c_regime_kernel_v1"
 RUL_CAP_KEY = "c_fitted_rul_caps_v1"
 HEALTH_KEY = "c_shared_sensor_health_v1"
-FEATURE_COUNT = 96
+SMALL_KERNEL_FEATURES = 96
+LARGE_KERNEL_FEATURES = 384
 HEALTH_FEATURES = 192
 HEALTH_STRENGTH = .50
 DEFAULT_HEALTH_STRENGTH = {"up": HEALTH_STRENGTH, "down": HEALTH_STRENGTH}
@@ -24,6 +25,15 @@ def kernel_basis(x, center, scale, active, frequencies, phase):
     local = np.clip((x[:, active] - center) / scale, -6, 6)
     kernel = np.cos(local @ frequencies + phase)
     return kernel * np.sqrt(2 / kernel.shape[1])
+
+
+def regime_basis_parameters(regime, training_rows, sensor_count, feature_count, deviation):
+    # Reconstruct the fit-time PCG64 sequence without storing dense random matrices.
+    sequence = np.random.SeedSequence([661, int(regime) & 0xffffffff])
+    generator = np.random.Generator(np.random.PCG64(sequence))
+    generator.integers(training_rows, size=(1024, 2))
+    frequencies = generator.normal(0, deviation, size=(sensor_count, feature_count))
+    return frequencies, generator.uniform(0, 2 * np.pi, feature_count)
 
 
 def fit_regime_kernel(model, x, truth, *, width=.7, penalty=.004, strength=1., tail_weight=0.):
@@ -52,8 +62,10 @@ def fit_regime_kernel(model, x, truth, *, width=.7, penalty=.004, strength=1., t
         indices = rng.integers(len(rows), size=(1024, 2))
         sample = np.clip((sensor_values[:, varies] - center) / scale, -6, 6)[indices]
         median = float(np.median(np.linalg.norm(sample[:, 0] - sample[:, 1], axis=1)))
-        frequencies = rng.normal(0, 1 / max(median * width, 1e-3), size=(len(active), FEATURE_COUNT))
-        phase = rng.uniform(0, 2 * np.pi, FEATURE_COUNT)
+        # Keep the smaller basis for sparsely sampled operating regimes.
+        feature_count = LARGE_KERNEL_FEATURES if len(rows) >= 4 * LARGE_KERNEL_FEATURES else SMALL_KERNEL_FEATURES
+        deviation = 1 / max(median * width, 1e-3)
+        frequencies, phase = regime_basis_parameters(regime, len(rows), len(active), feature_count, deviation)
         design = np.column_stack((linear[selected], kernel_basis(rows, center, scale, active, frequencies, phase)))
         ridge = len(design) * penalty * np.eye(design.shape[1])
         coefficients = np.linalg.solve(design.T @ design + ridge, design.T @ residual[selected])
@@ -65,7 +77,7 @@ def fit_regime_kernel(model, x, truth, *, width=.7, penalty=.004, strength=1., t
             weighted_design = design.T * weights
             coefficients = np.linalg.solve(weighted_design @ design + ridge, weighted_design @ residual[selected])
         corrections[str(regime)] = {"active": active.tolist(), "center": center.tolist(), "scale": scale.tolist(),
-                                    "frequencies": frequencies.tolist(), "phase": phase.tolist(),
+                                    "pcg64_basis_v1": [len(rows), feature_count, deviation],
                                     "coefficients": coefficients.tolist()}
     return {"strength": strength, "regimes": corrections}
 
@@ -85,10 +97,22 @@ def compile_regime_kernel(model, metadata=None):
         if (not active or len(set(active)) != len(active) or any(type(i) is not int or not 0 <= i < len(paths)
                 or '["key","sensors"]' not in paths[i] for i in active)):
             raise ValueError("invalid C regime correction sensor indices")
-        arrays = [np.asarray(data[name], dtype=np.float64)
-                  for name in ("center", "scale", "frequencies", "phase", "coefficients")]
         width = len(active)
-        expected = ((width,), (width,), (width, FEATURE_COUNT), (FEATURE_COUNT,), (FEATURE_COUNT + 2,))
+        if "pcg64_basis_v1" in data:
+            training_rows, size, deviation = data["pcg64_basis_v1"]
+            if (type(training_rows) is not int or not 256 <= training_rows <= np.iinfo(np.int64).max
+                    or type(size) is not int or size not in (SMALL_KERNEL_FEATURES, LARGE_KERNEL_FEATURES)
+                    or type(deviation) not in (int, float) or not np.isfinite(deviation) or deviation <= 0):
+                raise ValueError("invalid C kernel basis specification")
+            frequencies, phase = regime_basis_parameters(int(key), training_rows, width, size, deviation)
+        else:
+            frequencies, phase = data["frequencies"], data["phase"]
+        arrays = [np.asarray(value, dtype=np.float64) for value in
+                  (data["center"], data["scale"], frequencies, phase, data["coefficients"])]
+        feature_count = arrays[3].size
+        if feature_count not in (SMALL_KERNEL_FEATURES, LARGE_KERNEL_FEATURES):
+            raise ValueError("invalid C regime kernel dimension")
+        expected = ((width,), (width,), (width, feature_count), (feature_count,), (feature_count + 2,))
         if any(values.shape != shape or not np.isfinite(values).all() for values, shape in zip(arrays, expected, strict=True)):
             raise ValueError("invalid C regime correction weights")
         if (arrays[1] <= 0).any() or int(key) in compiled:
@@ -98,12 +122,12 @@ def compile_regime_kernel(model, metadata=None):
 
 
 def predict_regime_kernel(model, x, compiled):
-    predicted = model.predict(x)
     if compiled is None:
-        return apply_rul_caps(model, x, predicted)
+        return apply_rul_caps(model, x, model.predict(x))
     strength, settings, corrections = compiled
     regimes = np.rint(x[:, settings]).astype(int)
     linear = linear_basis(model, x)
+    predicted = np.maximum(0, linear[:, 1] * model.meta["target_scale"] + model.meta["target_mean"])
     for regime in np.unique(regimes):
         if regime not in corrections:
             continue
@@ -237,7 +261,8 @@ def fit_regime_health_coefficients(model, x, targets, engines):
         design = health_design(x[rows][:, sensors], regimes[rows], normalization, base[rows], frequencies, phase)
         _, index, counts = np.unique(engines[rows], return_inverse=True, return_counts=True)
         weighted = design.T * np.sqrt(np.median(counts) / counts[index])
-        penalty = .002 * len(design) * np.eye(design.shape[1])
+        rate = .0005 if len(counts) >= 24 else .002
+        penalty = rate * len(design) * np.eye(design.shape[1])
         coefficients[str(regime)] = np.linalg.solve(weighted @ design + penalty,
                                                      weighted @ (targets[rows] - base[rows])).tolist()
     return coefficients

@@ -22,13 +22,13 @@ import numpy as np
 
 from school_b_adaptation import refine_readout, training_bearings, training_bearing_weights
 from school_b_transfer import (B_ANCHOR_KEY, B_PARENT_CEILING_KEY, B_PARTIAL_DOWNSHIFT_KEY, B_SHORT_PROTECTION_KEY,
-                               B_TRANSFER_DOSE_KEY,
+                               B_TRANSFER_DOSE_KEY, B_RECOVERY_KEY,
                                MIN_TRANSFER_SNAPSHOTS, check_transfer, fit_conditional_shrink,
                                fit_short_protection, predict_model, store_partial_parent, store_transfer_anchor, update_group_shape,
                                update_prediction)
 from school_cache import RoundCache, array_digest, check_candidate_upload, file_digest, fingerprint, projection_digest
 from school_planner import history_evidence, planner_messages as structured_messages, rank_untried_actions
-from school_runtime import metric_gain, request_plan, run_trials, scope_regressions, scope_rmse, write_candidate
+from school_runtime import metric_gain, request_plan, run_trials, scope_regressions, scope_rmse, trial_training_key, write_candidate
 
 PROFILE = "B"
 TASK = "regression"
@@ -55,6 +55,7 @@ SHRINK_SETTINGS = (.25, .5, .15)
 CALIBRATED_UPDATE = "calibrated-update-1"
 GUARDED_TRANSFER = "transfer-coverage-quarter"
 GUARDED_CENTER = "centered-calibration-quarter"
+ENDPOINT_RECOVERY = "endpoint-recovery-quick"
 PARTIAL_DOWNSHIFT = "partial-endpoint-downshift"
 TRANSFER_RECIPES = {
     "transfer-parent-coverage": ("physical-average", 110, "parent-normalized-max-fitted-rank", 0.70, .025),
@@ -75,10 +76,11 @@ RECIPES = {
     "long-12": (12, 0.003, 128),
     "fine-8": (8, 0.0008, 128),
 }
-CITY_RECIPES = {**RECIPES, CALIBRATED_UPDATE: (1, .0004, 128),
+CITY_RECIPES = {**RECIPES, ENDPOINT_RECOVERY: RECIPES["quick-2"], CALIBRATED_UPDATE: (1, .0004, 128),
                 GUARDED_TRANSFER: (*RECIPES["transfer-parent-coverage"], .25),
                 GUARDED_CENTER: (*RECIPES[CENTERED_SHRINK_RECIPE], .25)}
 DESCRIPTIONS = {
+    ENDPOINT_RECOVERY: "two parent Adam epochs with endpoint weighting and an inherited prediction ceiling",
     "transfer-parent-coverage": "fit a bearing residual and gate on inherited feature coverage plus sensor disagreement",
     CENTERED_RECIPE: "continue the accepted coverage model using 40 Adam steps on within-bearing RUL error",
     CENTERED_SHRINK_RECIPE: "continue for 40 steps and fit conditional log shrinkage from training labels",
@@ -204,6 +206,23 @@ def trainer(parent, x, y, recipe, seed, *, fit_weights=None, fit_groups=None, fi
         candidate.meta[B_TRANSFER_DOSE_KEY] = CITY_RECIPES[recipe][-1]
         history[0]["transfer_dose"] = CITY_RECIPES[recipe][-1]
         return candidate, history
+    if recipe == ENDPOINT_RECOVERY:
+        if B_PARENT_CEILING_KEY not in parent.meta or B_RECOVERY_KEY in parent.meta:
+            raise ValueError("endpoint recovery requires a partial-endpoint parent")
+        model = deepcopy(parent)
+        epochs, rate, batch_size = CITY_RECIPES[recipe]
+        model.meta.update(learning_rate=rate, batch_size=batch_size, seed=seed)
+        # Give observed failure endpoints a voice while retaining the entire target range.
+        weights = 1. / (60. + y)
+        rng = np.random.default_rng(np.random.SeedSequence([seed, parent.meta["epochs"]]))
+        indices = rng.choice(len(y), size=len(y), p=weights / weights.sum())
+        losses = model.fit(x[indices], y[indices], epochs)
+        model.meta[B_RECOVERY_KEY] = {"projection": fit_projection,
+                                      "params": {name: w.tolist() for name, w in parent.params.items()}}
+        check_checkpoint(model)
+        steps = (len(y) + batch_size - 1) // batch_size
+        return model, [{"epoch": parent.meta["epochs"] + i, "step": parent.meta["steps"] + i * steps,
+                        "loss": loss} for i, loss in enumerate(losses, 1)]
     if recipe in (CENTERED_RECIPE, CENTERED_SHRINK_RECIPE, GAIN_RECIPE, PHASE_RECIPE, SHRINK_RECIPE):
         if fit_groups is None or fit_projection is None or parent.meta.get("school_b_readout_projection") != fit_projection:
             raise ValueError("B group-centered continuation requires its original fitting projection")
@@ -391,9 +410,14 @@ def evaluate_partial_downshift(root, cache, parent, base, base_artifact, evaluat
         return None
     check_checkpoint(model)
     key = fingerprint([base["cache"]["training_key"], PARTIAL_DOWNSHIFT, .25, "parent-ceiling"])
+    return score_derived_model(root, cache, key, PARTIAL_DOWNSHIFT, model, base, epochs, evaluate, vx, vy,
+                               projection_key)
+
+
+def score_derived_model(root, cache, key, recipe, model, base, epochs, evaluate, vx, vy, projection_key):
     entry = cache.training(key)
     if entry is None:
-        output = root / (PARTIAL_DOWNSHIFT + ".npz")
+        output = root / (recipe + ".npz")
         save_compact_checkpoint(model, output)
         details = cache.add_training(key, output, epoch_history=epochs, training_rows=base["training_rows"],
                                      initial_steps=base["initial_steps"], final_steps=base["final_steps"])
@@ -404,7 +428,7 @@ def evaluate_partial_downshift(root, cache, parent, base, base_artifact, evaluat
         score, prediction = evaluate(model, vx, vy)
         cache.add_score(details, projection_key, score, array_digest(prediction, "<f8"))
     evaluation = details["scores"][projection_key]
-    return {**base, **evaluation["metrics"], "recipe": PARTIAL_DOWNSHIFT, "derived_from": base["recipe"],
+    return {**base, **evaluation["metrics"], "recipe": recipe, "derived_from": base["recipe"],
             "actual_optimizer_steps": 0, "actual_training_rows": 0,
             "cache": {"training_key": key, "score_key": fingerprint([key, projection_key]),
                       "checkpoint_sha256": details["checkpoint_sha256"], "prediction_sha256": evaluation["prediction_sha256"],
@@ -453,13 +477,23 @@ def train(rnd, *, city_screen=False):
     enough_paired_validation = ((validation_groups is not None and len(set(validation_groups)) >= 2)
                                 or (np.count_nonzero(vy < 60.) >= 24 and np.count_nonzero(vy >= 60.) >= 24))
     partial_applied = supported_partial and B_PARTIAL_DOWNSHIFT_KEY in parent.meta
-    if partial_applied:
+    recovery = parent.meta.get(B_RECOVERY_KEY)
+    if city_screen and not supported_partial and np.min(y) == 0 and "school_b_transfer" in parent.meta:
+        if B_PARENT_CEILING_KEY in parent.meta and recovery is None and enough_paired_validation:
+            available_recipes = {ENDPOINT_RECOVERY: CITY_RECIPES[ENDPOINT_RECOVERY], **available_recipes}
+        elif fit_groups is None:
+            preferred = {key: available_recipes[key] for key in ("quick-2", "fine-8") if key in available_recipes}
+            available_recipes = {**preferred, **available_recipes}
+    if partial_applied or (recovery is not None and recovery["projection"] == train_projection):
         # Repeating ordinary gradient updates without observed endpoints can undo the guard.
         available_recipes = {}
 
     def fit_candidate(model, data, targets, action, seed):
         adapted, losses = trainer(model, data, targets, action, seed, fit_weights=fit_weights, fit_groups=fit_groups,
                                   fit_projection=train_projection, city_policy=city_screen)
+        if action == ENDPOINT_RECOVERY:
+            return adapted, losses
+        adapted.meta.pop(B_RECOVERY_KEY, None)
         if city_screen and not supported_partial:
             adapted.meta.pop(B_PARTIAL_DOWNSHIFT_KEY, None)
             adapted.meta.pop(B_PARENT_CEILING_KEY, None)
@@ -520,13 +554,43 @@ def train(rnd, *, city_screen=False):
         receipt, plan, fallback = request_plan(rnd, context, build_messages, fallback_plan, max_tokens)
         requested = plan["actions"]
         reuse_only = not requested
+        coverage = "transfer-parent-coverage"
+        coverage_pair = {coverage, GUARDED_TRANSFER}
+        compare_doses = (screened and not supported_partial and validation_groups is not None
+                         and len(set(validation_groups)) >= 2 and coverage_pair.issubset(next_actions)
+                         and bool(requested) and set(requested).issubset(coverage_pair))
+        order = [coverage] if compare_doses else requested or list(available_recipes)
         trials, artifacts, execution = run_trials(
-            rnd, root, cache, requested or list(available_recipes), available_recipes, reuse_only=reuse_only, pack_id=pack_id,
+            rnd, root, cache, order, available_recipes, reuse_only=reuse_only, pack_id=pack_id,
             parent_hash=parent_hash, parent=parent, seed=seed, train_projection=train_projection,
             projection_key=projection_key, trainer_id=trainer_id, trainer=fit_candidate, score_projection=evaluate,
-            x=x, y=y, vx=vx, vy=vy, load_checkpoint=Model.load, prediction_dtype="<f8",
+            x=x, y=y, vx=vx, vy=vy, load_checkpoint=load_checkpoint, prediction_dtype="<f8",
+            save_checkpoint=save_compact_checkpoint,
         )
+        if compare_doses:
+            base = trials[0]
+            checkpoint, epochs = artifacts[coverage]
+            model = Model.load(checkpoint)
+            dose = CITY_RECIPES[GUARDED_TRANSFER][-1]
+            model.meta[B_TRANSFER_DOSE_KEY] = dose
+            check_checkpoint(model)
+            epochs = [dict(epoch) for epoch in epochs]
+            epochs[0]["transfer_dose"] = dose
+            key = trial_training_key(pack_id, parent_hash, GUARDED_TRANSFER, CITY_RECIPES[GUARDED_TRANSFER],
+                                     train_projection, trainer_id, seed)
+            variant, artifact = score_derived_model(root, cache, key, GUARDED_TRANSFER, model, base, epochs,
+                                                    evaluate, vx, vy, projection_key)
+            trials.append(variant)
+            artifacts[GUARDED_TRANSFER] = artifact
+            execution["derived_candidates"] = 1
+            counter = "scored_candidates" if variant["cache"]["score_reused_from_round"] is None else "reused_scores"
+            execution[counter] += 1
         rejected = {trial["recipe"]: city_risk(parent_score, trial) for trial in trials} if city_screen else {}
+        for trial in trials:
+            if trial["recipe"] == ENDPOINT_RECOVERY:
+                short_risk = scope_regressions(parent_score["short_bands_rmse"], trial["short_bands_rmse"],
+                                               ratio=1.02, absolute=2.)
+                rejected[ENDPOINT_RECOVERY].update(short_risk)
         best = select_best([trial for trial in trials if not rejected.get(trial["recipe"])])
         if supported_partial and enough_paired_validation and best:
             measured_variant = evaluate_partial_downshift(root, cache, parent, best, artifacts[best["recipe"]],
@@ -607,6 +671,8 @@ def train(rnd, *, city_screen=False):
         config["adoption"] = {"margin": METRIC_EPSILON, "gain": gain, "accepted": accepted, "reason": why,
                               "selected_rmse": measured if accepted else parent_score[METRIC],
                               "measurement_source": measurement_source}
+        if recovery is not None and recovery["projection"] == train_projection and not trials and not missing_bands:
+            config["adoption"]["reason"] = "endpoint_recovery_already_applied"
         trace = {"context": context, "raw_reply": raw_reply, "parent": parent_score, "candidate_rmse": measured,
                  "selected_checkpoint_sha256": selected_hash, "selected_artifact_id": selected_artifact,
                  "configuration": config}

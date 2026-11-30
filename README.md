@@ -1,11 +1,3 @@
-# 智训引擎 ABC 工况续训版
+# 智训引擎 ABC 合并版
 
-基于赛方发布的 NumPy 模型检查点和 SDK 1.0.4，在各轮读取选定父检查点并保存新的 `checkpoint.npz`。镜像提供独立预测入口。
-
-A 使用训练投影拟合传感器相对响应，修正乙醛和乙醇的混淆。B 在训练缺少失效末端时，比较原续训候选与受父模型约束的候选。C 在覆盖充分的工况内进行真实续训，并比较共享校正和按工况拟合的误差校正，其他工况使用父模型预测。C 的门控逐个检查候选的总体误差、整机误差、寿命段和误差尾部。
-
-单一 Linux amd64 Docker 镜像已重载验收，A、B、C 分别完成十轮续训与独立预测。固定公开回放中，相比 RC19，A 最差阶段 Macro-F1 增益由 −0.19 提高至 +8.54 个百分点，B 匿名轴承最差阶段相对增益由 −0.54% 提高至 +3.35%，C 最差阶段相对增益由 +5.93% 提高至 +6.29%。C 第 5–7 轮公开 RMSE 由 50.883 降至 50.687 循环。上述结果均为本地验收数据。
-
-归档 SHA-256 为 `ccafab220f1cbc996655618e3929cee1b9e85fcf7a43b551319819d7d0cdbc70`。构建依赖和复现实验使用赛方提供的 SDK 和公开数据。提交时由平台绑定指定模型。
-
-[官方构建依赖](source/PREPARE_OFFICIAL.md) · [构建说明](source/README.md) · [本版本实验记录](training-records/abc-regime-final/README.md) · [数据来源](training-records/DATA_SOURCES.md)
+[本次发布验收](training-records/abc-bearing-final/README.md) · [Harness 实现](source/) · [官方评测环境准备](source/PREPARE_OFFICIAL.md)

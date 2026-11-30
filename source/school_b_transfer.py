@@ -21,6 +21,7 @@ B_SHORT_PROTECTION_KEY = "school_b_short_protection"
 B_TRANSFER_DOSE_KEY = "school_b_transfer_dose"
 B_PARTIAL_DOWNSHIFT_KEY = "school_b_partial_endpoint_downshift"
 B_PARENT_CEILING_KEY = "school_b_partial_endpoint_parent"
+B_RECOVERY_KEY = "school_b_endpoint_recovery_v1"
 B_PARENT_CEILING_MAX_BYTES = 2 * 1024 * 1024
 BAND_ENERGIES = ("band1_energy_0_2k", "band2_energy_2k_6k", "band3_energy_6k_12k")
 
@@ -320,6 +321,19 @@ def check_transfer(parent):
     downshift = meta.get(B_PARTIAL_DOWNSHIFT_KEY)
     if downshift is not None and (anchor is None or type(downshift) not in (int, float) or not 0 < downshift <= 1):
         raise ValueError("invalid B partial endpoint correction")
+    recovery = meta.get(B_RECOVERY_KEY)
+    if recovery is not None:
+        if (not isinstance(recovery, dict) or set(recovery) != {"projection", "params"}
+                or not isinstance(recovery["projection"], str) or len(recovery["projection"]) != 64
+                or not isinstance(recovery["params"], dict) or set(recovery["params"]) != set(parent.params)
+                or B_PARENT_CEILING_KEY not in meta):
+            raise ValueError("invalid B recovery checkpoint")
+        reference = copy(parent)
+        reference.params = {name: np.asarray(values, dtype=float) for name, values in recovery["params"].items()}
+        if any(weights.shape != parent.params[name].shape or not np.isfinite(weights).all()
+               for name, weights in reference.params.items()):
+            raise ValueError("invalid B recovery parent weights")
+        parent.recovery_parent = reference
     encoded_snapshot = meta.get(B_PARENT_CEILING_KEY)
     if encoded_snapshot is not None:
         if downshift is None or not isinstance(encoded_snapshot, str):
@@ -397,6 +411,8 @@ def check_transfer(parent):
 
 def predict_model(model, x):
     prediction = predict_uncapped(model, x)
+    if B_RECOVERY_KEY in model.meta:
+        prediction = np.minimum(prediction, predict_uncapped(model.recovery_parent, x))
     if B_PARENT_CEILING_KEY in model.meta:
         parent_prediction = predict_uncapped(model.partial_endpoint_parent, x)
         prediction = np.minimum(prediction, parent_prediction)

@@ -20,16 +20,20 @@ def request_plan(rnd, context, messages, fallback, max_tokens):
     return receipt, parsed if parsed is not None else fallback(context), parsed is None
 
 
+def trial_training_key(pack_id, parent_hash, recipe, parameters, train_projection, trainer_id, seed):
+    return fingerprint({"pack": pack_id, "parent": parent_hash, "recipe": recipe,
+                        "parameters": parameters, "training": train_projection,
+                        "trainer": trainer_id, "seed": seed})
+
+
 def run_trials(rnd, root, cache, order, recipes, *, reuse_only, pack_id, parent_hash, parent, seed,
                train_projection, projection_key, trainer_id, trainer, score_projection, x, y, vx, vy,
-               load_checkpoint, prediction_dtype):
+               load_checkpoint, prediction_dtype, save_checkpoint=None):
     trials, artifacts = [], {}
     counts = dict(trained_candidates=0, reused_candidates=0, scored_candidates=0, reused_scores=0,
                   training_rows=0, optimizer_steps=0)
     for recipe in order:
-        key = fingerprint({"pack": pack_id, "parent": parent_hash, "recipe": recipe,
-                           "parameters": recipes[recipe], "training": train_projection,
-                           "trainer": trainer_id, "seed": seed})
+        key = trial_training_key(pack_id, parent_hash, recipe, recipes[recipe], train_projection, trainer_id, seed)
         cached = cache.training(key) if getattr(rnd, "reuse_candidates", True) else None
         if reuse_only and cached is None:
             continue
@@ -37,7 +41,10 @@ def run_trials(rnd, root, cache, order, recipes, *, reuse_only, pack_id, parent_
         if cached is None:
             candidate, epochs = trainer(parent, x, y, recipe, seed)
             checkpoint = root / (recipe + ".npz")
-            candidate.save(checkpoint)
+            if save_checkpoint is None:
+                candidate.save(checkpoint)
+            else:
+                save_checkpoint(candidate, checkpoint)
             entry = cache.add_training(key, checkpoint, epoch_history=epochs, training_rows=len(x) * len(epochs),
                                        initial_steps=parent.meta["steps"], final_steps=candidate.meta["steps"])
             counts["trained_candidates"] += 1
